@@ -388,15 +388,20 @@ jobs:
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           name: nvproxy ${{ needs.version.outputs.tag }}
+          # Use a glob so optional ARM64 assets are attached only when their
+          # builds succeeded. If an ARM64 build failed, its file is absent and
+          # is simply not listed; the mandatory x86_64 assets + checksums are
+          # always present (enforced by the Validate assets step above).
           files: |
             release/nvproxy-linux-x86_64
-            release/nvproxy-linux-aarch64
             release/nvproxy-windows-x86_64.exe
+            release/nvproxy-linux-aarch64
             release/nvproxy-windows-aarch64.exe
             release/SHA256SUMS.txt
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(needs.version.outputs.tag, '-') }}
+          fail_on_unmatched_files: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
