@@ -50,13 +50,19 @@ async fn main() {
     // Initialize logging.
     init_logging(&cfg);
 
-    // Surface where the proxy API key came from. A silent environment override
-    // of the JSON-stored key is a common source of confusing 401s, so make the
+    // Surface where the API keys came from. A silent environment override of a
+    // stored key is a common source of confusing auth failures, so make the
     // effective source explicit (never the key value itself).
     if cfg.auth.enabled {
         tracing::info!(
             proxy_api_key_source = cfg.auth.key_source.label(),
             "proxy API key source"
+        );
+    }
+    if cfg.provider.nvidia.configured {
+        tracing::info!(
+            nvidia_api_key_source = cfg.provider.nvidia.key_source.label(),
+            "NVIDIA API key source"
         );
     }
 
@@ -159,6 +165,10 @@ fn print_config_summary(cfg: &config::Config) {
     println!("  provider: nvidia");
     println!("  base_url: {}", cfg.provider.nvidia.base_url);
     println!("  api_key_configured: {}", cfg.provider.nvidia.configured);
+    println!(
+        "  nvidia_api_key_source: {}",
+        cfg.provider.nvidia.key_source.label()
+    );
     println!("  auth_enabled: {}", cfg.auth.enabled);
     println!(
         "  proxy_api_key_configured: {}",

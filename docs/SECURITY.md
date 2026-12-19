@@ -25,7 +25,10 @@ Loopback addresses considered safe: `127.0.0.1`, `::1`, `localhost`.
 ## NVIDIA credential isolation
 
 - The NVIDIA API key is read from the environment (the variable named by
-  `provider.nvidia.api_key_env`, default `NVIDIA_API_KEY`).
+  `provider.nvidia.api_key_env`, default `NVIDIA_API_KEY`). Exporting
+  `NVIDIA_API_KEY` in your shell (or placing it in a `.env` file in the working
+  directory) is picked up automatically — no config file edit required. The
+  environment takes precedence over a key stored in the JSON config.
 - It is **never**:
   - hardcoded,
   - committed to the repository,
@@ -33,6 +36,9 @@ Loopback addresses considered safe: `127.0.0.1`, `::1`, `localhost`.
   - returned in any response,
   - included in tracing spans,
   - exposed through `/metrics`, `/health`, or `/ready`.
+- Only the key **source** (e.g. `environment (NVIDIA_API_KEY)` or `json config`)
+  is logged — never the value — so an environment override is visible without
+  leaking the secret. Check it with `nvproxy --print-config | grep api_key_source`.
 - The client's **local proxy key is never forwarded** to NVIDIA. The incoming
   `Authorization` header is stripped and replaced with a fresh upstream
   `Authorization: Bearer <nvidia-key>`.

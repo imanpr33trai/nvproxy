@@ -92,13 +92,25 @@ Unknown fields are ignored on read (forward-compatible).
 
 Deterministic, highest wins:
 
-1. **Explicit environment override** (`NVIDIA_API_KEY`, `NVIDIA_BASE_URL`).
+1. **Explicit environment override** (`NVIDIA_API_KEY`, `PROXY_API_KEY`,
+   `NVIDIA_BASE_URL`).
 2. **Persistent JSON configuration** (this file).
 3. **TOML defaults**.
 4. **Built-in safe defaults**.
 
 An **empty** environment variable never erases a stored secret: environment
 overrides apply only when the variable is present and non-empty.
+
+The proxy key (`settings.proxy_api_key`) and the NVIDIA provider key
+(`providers.<name>.api_key`) are each resolved from the environment first, then
+from this file. To see which source is actually in effect (the value is never
+logged), run:
+
+```bash
+nvproxy --print-config | grep api_key_source
+#   nvidia_api_key_source: environment (NVIDIA_API_KEY)   # or: json config
+#   proxy_api_key_source: json config                     # or: environment (PROXY_API_KEY)
+```
 
 ## How the runtime uses it
 

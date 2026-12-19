@@ -253,10 +253,11 @@ fn apply_env_overrides(cfg: &mut Config) {
     if let Ok(v) = env::var("NVIDIA_API_KEY") {
         // Store directly; also reflected via resolve_secrets.
         cfg.provider.nvidia.api_key = Some(v);
+        cfg.provider.nvidia.key_source = super::KeySource::EnvVar("NVIDIA_API_KEY");
     }
     if let Ok(v) = env::var("PROXY_API_KEY") {
         cfg.auth.api_key = Some(v);
-        cfg.auth.key_source = super::KeySource::EnvVar;
+        cfg.auth.key_source = super::KeySource::EnvVar("PROXY_API_KEY");
     }
     if let Ok(v) = env::var("NVPROXY_MAX_CONCURRENT_REQUESTS") {
         if let Ok(n) = v.parse() {
@@ -276,11 +277,14 @@ fn apply_env_overrides(cfg: &mut Config) {
 /// Resolve API keys from their configured environment variable names.
 fn resolve_secrets(cfg: &mut Config) {
     // NVIDIA key: prefer direct NVIDIA_API_KEY (already set), else read api_key_env.
+    // This is what makes `export NVIDIA_API_KEY=...` picked up automatically from
+    // the shell environment, even when the JSON/TOML config stores an empty key.
     if cfg.provider.nvidia.api_key.is_none() {
         let env_name = &cfg.provider.nvidia.api_key_env;
         if let Ok(v) = env::var(env_name) {
             if !v.is_empty() {
                 cfg.provider.nvidia.api_key = Some(v);
+                cfg.provider.nvidia.key_source = super::KeySource::NamedEnvVar;
             }
         }
     }

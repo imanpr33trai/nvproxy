@@ -71,6 +71,8 @@ pub struct NvidiaConfig {
     pub connect_timeout_ms: u64,
     /// Whether the provider is configured with a usable API key.
     pub configured: bool,
+    /// Where the effective NVIDIA API key came from (diagnostics only).
+    pub key_source: KeySource,
 }
 
 impl Default for NvidiaConfig {
@@ -82,33 +84,37 @@ impl Default for NvidiaConfig {
             api_key: None,
             connect_timeout_ms: 10_000,
             configured: false,
+            key_source: KeySource::None,
         }
     }
 }
 
-/// Where the effective proxy API key came from. Used for diagnostics so a
-/// silent environment override of the stored key is visible.
+/// Where an effective API key came from. Used for diagnostics so a silent
+/// environment override of a stored key is visible. Shared by the proxy API key
+/// and the NVIDIA provider API key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeySource {
-    /// No proxy API key is configured.
+    /// No key is configured.
     #[default]
     None,
-    /// Set directly by the `PROXY_API_KEY` environment variable.
-    EnvVar,
-    /// Set via the environment variable named by `auth.api_key_env`.
+    /// Set directly by a dedicated environment variable. Carries the variable
+    /// name so the label is accurate for both `PROXY_API_KEY` and
+    /// `NVIDIA_API_KEY`.
+    EnvVar(&'static str),
+    /// Set via the environment variable named by `api_key_env` (a custom name).
     NamedEnvVar,
-    /// Set in the persistent JSON configuration (`settings.proxy_api_key`).
+    /// Set in the persistent JSON configuration.
     JsonConfig,
 }
 
 impl KeySource {
     /// A short, stable label for logs and `--print-config`.
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            KeySource::None => "none",
-            KeySource::EnvVar => "environment (PROXY_API_KEY)",
-            KeySource::NamedEnvVar => "environment (custom env var)",
-            KeySource::JsonConfig => "json config",
+            KeySource::None => "none".to_string(),
+            KeySource::EnvVar(name) => format!("environment ({name})"),
+            KeySource::NamedEnvVar => "environment (custom env var)".to_string(),
+            KeySource::JsonConfig => "json config".to_string(),
         }
     }
 }

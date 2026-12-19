@@ -58,6 +58,7 @@ pub fn apply_json(cfg: &mut Config, json: &JsonConfig) -> Result<usize, Error> {
         if std::env::var("NVIDIA_API_KEY").is_err() && !api_key.is_empty() {
             cfg.provider.nvidia.api_key = Some(api_key);
             cfg.provider.nvidia.configured = true;
+            cfg.provider.nvidia.key_source = crate::config::KeySource::JsonConfig;
         }
     }
 
@@ -165,6 +166,7 @@ pub fn reapply_env_overrides(cfg: &mut Config) {
         if !v.is_empty() {
             cfg.provider.nvidia.api_key = Some(v);
             cfg.provider.nvidia.configured = true;
+            cfg.provider.nvidia.key_source = crate::config::KeySource::EnvVar("NVIDIA_API_KEY");
         }
     }
 }
@@ -219,6 +221,23 @@ mod tests {
         assert_eq!(cfg.provider.nvidia.base_url, "https://json.example/v1");
         assert_eq!(cfg.provider.nvidia.api_key.as_deref(), Some("json-key"));
         assert!(cfg.provider.nvidia.configured);
+        // The key came from the JSON config, not the environment.
+        assert_eq!(
+            cfg.provider.nvidia.key_source,
+            crate::config::KeySource::JsonConfig
+        );
+    }
+
+    #[test]
+    fn nvidia_key_source_is_none_when_absent() {
+        let mut cfg = Config::default();
+        let json = JsonConfig::empty();
+        let _ = apply_json(&mut cfg, &json).unwrap();
+        assert!(!cfg.provider.nvidia.configured);
+        assert_eq!(
+            cfg.provider.nvidia.key_source,
+            crate::config::KeySource::None
+        );
     }
 
     #[test]
@@ -343,14 +362,17 @@ mod tests {
     fn proxy_key_env_wins_over_json() {
         let mut cfg = Config::default();
         cfg.auth.api_key = Some("env-proxy-key".into()); // env already set it
-        cfg.auth.key_source = crate::config::KeySource::EnvVar;
+        cfg.auth.key_source = crate::config::KeySource::EnvVar("PROXY_API_KEY");
         let mut json = JsonConfig::empty();
         json.settings.proxy_api_key = Some("stored-proxy-key".into());
         apply_proxy_api_key(&mut cfg, &json);
         // Env value must not be overwritten by JSON.
         assert_eq!(cfg.auth.api_key.as_deref(), Some("env-proxy-key"));
         // The source must remain the environment, not the JSON value.
-        assert_eq!(cfg.auth.key_source, crate::config::KeySource::EnvVar);
+        assert_eq!(
+            cfg.auth.key_source,
+            crate::config::KeySource::EnvVar("PROXY_API_KEY")
+        );
     }
 
     #[test]
@@ -379,7 +401,14 @@ mod tests {
     fn key_source_labels_are_stable() {
         use crate::config::KeySource;
         assert_eq!(KeySource::None.label(), "none");
-        assert_eq!(KeySource::EnvVar.label(), "environment (PROXY_API_KEY)");
+        assert_eq!(
+            KeySource::EnvVar("PROXY_API_KEY").label(),
+            "environment (PROXY_API_KEY)"
+        );
+        assert_eq!(
+            KeySource::EnvVar("NVIDIA_API_KEY").label(),
+            "environment (NVIDIA_API_KEY)"
+        );
         assert_eq!(KeySource::JsonConfig.label(), "json config");
     }
 }

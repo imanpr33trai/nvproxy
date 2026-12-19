@@ -253,9 +253,17 @@ supported fields and limitations.
 ## Troubleshooting
 
 - **"NVIDIA provider is not configured"**: set `NVIDIA_API_KEY` in the
-  environment (or the variable named by `provider.nvidia.api_key_env`).
+  environment (or the variable named by `provider.nvidia.api_key_env`). nvproxy
+  reads `NVIDIA_API_KEY` automatically from the environment, so exporting it in
+  your shell (or a `.env` file) is enough.
 - **"authentication is enabled but ... not set"**: set `PROXY_API_KEY` (or the
   variable named by `auth.api_key_env`).
+- **401 "Invalid or missing authentication credentials"**: the key your client
+  sent does not match the effective proxy key. The `PROXY_API_KEY` environment
+  variable **overrides** the key stored in `config.json`, so a stale env var is
+  the usual culprit. Check which source is in effect (the value is never
+  logged): `nvproxy --print-config | grep proxy_api_key_source`. Make the env
+  var and `config.json` agree, or unset the stale one, then restart.
 - **503 on chat requests**: the concurrency limit was reached; increase
   `server.max_concurrent_requests` or reduce load.
 - **413 on chat requests**: the request body exceeded

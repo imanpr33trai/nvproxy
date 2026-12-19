@@ -79,20 +79,46 @@ nvproxy --print-config
 
 ## Environment variables
 
+nvproxy automatically reads its API keys from the process environment. You do
+**not** have to put them in a config file — exporting them in your shell (or a
+`.env` file in the working directory, which nvproxy loads on startup) is enough.
+
 | Variable | Overrides | Description |
 |---|---|---|
-| `NVIDIA_API_KEY` | `provider.nvidia.api_key` | The NVIDIA API key. |
-| `PROXY_API_KEY` | `auth.api_key` | The local proxy API key. |
+| `NVIDIA_API_KEY` | `provider.nvidia.api_key` | The NVIDIA API key. Read automatically from the environment. |
+| `PROXY_API_KEY` | `auth.api_key` | The local proxy API key. Read automatically from the environment. |
 | `NVPROXY_HOST` | `server.host` | Bind host. |
 | `NVPROXY_PORT` | `server.port` | Bind port. |
 | `NVIDIA_BASE_URL` | `provider.nvidia.base_url` | Upstream base URL. |
 | `NVIDIA_CHAT_COMPLETIONS_URL` | `provider.nvidia.chat_completions_url` | Explicit chat URL. |
-| `NVIDIA_API_KEY_ENV` | `provider.nvidia.api_key_env` | Env var name for the NVIDIA key. |
-| `PROXY_API_KEY_ENV` | `auth.api_key_env` | Env var name for the proxy key. |
+| `NVIDIA_API_KEY_ENV` | `provider.nvidia.api_key_env` | Env var name for the NVIDIA key (default `NVIDIA_API_KEY`). |
+| `PROXY_API_KEY_ENV` | `auth.api_key_env` | Env var name for the proxy key (default `PROXY_API_KEY`). |
 | `NVPROXY_AUTH_ENABLED` | `auth.enabled` | Enable/disable auth. |
 | `NVPROXY_MAX_CONCURRENT_REQUESTS` | `server.max_concurrent_requests` | Concurrency limit. |
 | `NVPROXY_MAX_REQUEST_BODY_BYTES` | `server.max_request_body_bytes` | Body limit. |
 | `NVPROXY_LOG_LEVEL` | `logging.level` | Log level. |
+
+### Where the keys come from (precedence)
+
+Each key is resolved from the first source that provides a non-empty value:
+
+1. The dedicated environment variable (`NVIDIA_API_KEY`, `PROXY_API_KEY`).
+2. The environment variable named by `api_key_env` (if you renamed it).
+3. The persistent JSON config (`~/.config/nvproxy/config.json`) — the
+   provider `api_key` / `settings.proxy_api_key`.
+
+**The environment wins over the config file.** If you `export NVIDIA_API_KEY=...`
+(or have it in a `.env`), that value is used even when the JSON config stores a
+different (or empty) key. To see which source is actually in effect, check the
+startup log or `nvproxy --print-config`:
+
+```bash
+nvproxy --print-config | grep api_key_source
+#   nvidia_api_key_source: environment (NVIDIA_API_KEY)
+#   proxy_api_key_source: json config
+```
+
+The effective **source** is logged; the key **value** never is.
 
 ## Validation rules
 
