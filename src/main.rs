@@ -50,6 +50,16 @@ async fn main() {
     // Initialize logging.
     init_logging(&cfg);
 
+    // Surface where the proxy API key came from. A silent environment override
+    // of the JSON-stored key is a common source of confusing 401s, so make the
+    // effective source explicit (never the key value itself).
+    if cfg.auth.enabled {
+        tracing::info!(
+            proxy_api_key_source = cfg.auth.key_source.label(),
+            "proxy API key source"
+        );
+    }
+
     if print_config {
         print_config_summary(&cfg);
         return;
@@ -154,6 +164,7 @@ fn print_config_summary(cfg: &config::Config) {
         "  proxy_api_key_configured: {}",
         cfg.proxy_api_key().is_some()
     );
+    println!("  proxy_api_key_source: {}", cfg.auth.key_source.label());
     println!("  retry_enabled: {}", cfg.retry.enabled);
     println!(
         "  default_model: {}",

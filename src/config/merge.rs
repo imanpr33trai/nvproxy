@@ -177,12 +177,14 @@ pub fn reapply_env_overrides(cfg: &mut Config) {
 /// is ignored so it never erases a valid env-provided key.
 pub fn apply_proxy_api_key(cfg: &mut Config, json: &JsonConfig) {
     if cfg.auth.api_key.is_some() {
-        // Env (or TOML) already provided a key; it wins.
+        // Env (or TOML) already provided a key; it wins. The source was set by
+        // the loader, so we leave it as-is.
         return;
     }
     if let Some(key) = &json.settings.proxy_api_key {
         if !key.is_empty() {
             cfg.auth.api_key = Some(key.clone());
+            cfg.auth.key_source = crate::config::KeySource::JsonConfig;
         }
     }
 }
@@ -334,17 +336,21 @@ mod tests {
         json.settings.proxy_api_key = Some("stored-proxy-key".into());
         apply_proxy_api_key(&mut cfg, &json);
         assert_eq!(cfg.auth.api_key.as_deref(), Some("stored-proxy-key"));
+        assert_eq!(cfg.auth.key_source, crate::config::KeySource::JsonConfig);
     }
 
     #[test]
     fn proxy_key_env_wins_over_json() {
         let mut cfg = Config::default();
         cfg.auth.api_key = Some("env-proxy-key".into()); // env already set it
+        cfg.auth.key_source = crate::config::KeySource::EnvVar;
         let mut json = JsonConfig::empty();
         json.settings.proxy_api_key = Some("stored-proxy-key".into());
         apply_proxy_api_key(&mut cfg, &json);
         // Env value must not be overwritten by JSON.
         assert_eq!(cfg.auth.api_key.as_deref(), Some("env-proxy-key"));
+        // The source must remain the environment, not the JSON value.
+        assert_eq!(cfg.auth.key_source, crate::config::KeySource::EnvVar);
     }
 
     #[test]
@@ -356,6 +362,7 @@ mod tests {
         apply_proxy_api_key(&mut cfg, &json);
         // An empty stored key must not be applied.
         assert_eq!(cfg.auth.api_key, None);
+        assert_eq!(cfg.auth.key_source, crate::config::KeySource::None);
     }
 
     #[test]
@@ -365,5 +372,14 @@ mod tests {
         let json = JsonConfig::empty();
         apply_proxy_api_key(&mut cfg, &json);
         assert_eq!(cfg.auth.api_key, None);
+        assert_eq!(cfg.auth.key_source, crate::config::KeySource::None);
+    }
+
+    #[test]
+    fn key_source_labels_are_stable() {
+        use crate::config::KeySource;
+        assert_eq!(KeySource::None.label(), "none");
+        assert_eq!(KeySource::EnvVar.label(), "environment (PROXY_API_KEY)");
+        assert_eq!(KeySource::JsonConfig.label(), "json config");
     }
 }

@@ -86,6 +86,33 @@ impl Default for NvidiaConfig {
     }
 }
 
+/// Where the effective proxy API key came from. Used for diagnostics so a
+/// silent environment override of the stored key is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeySource {
+    /// No proxy API key is configured.
+    #[default]
+    None,
+    /// Set directly by the `PROXY_API_KEY` environment variable.
+    EnvVar,
+    /// Set via the environment variable named by `auth.api_key_env`.
+    NamedEnvVar,
+    /// Set in the persistent JSON configuration (`settings.proxy_api_key`).
+    JsonConfig,
+}
+
+impl KeySource {
+    /// A short, stable label for logs and `--print-config`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            KeySource::None => "none",
+            KeySource::EnvVar => "environment (PROXY_API_KEY)",
+            KeySource::NamedEnvVar => "environment (custom env var)",
+            KeySource::JsonConfig => "json config",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     pub enabled: bool,
@@ -93,6 +120,8 @@ pub struct AuthConfig {
     pub api_key_env: String,
     /// Resolved proxy API key. Never logged.
     pub api_key: Option<String>,
+    /// Where the effective proxy API key came from (diagnostics only).
+    pub key_source: KeySource,
 }
 
 impl Default for AuthConfig {
@@ -101,6 +130,7 @@ impl Default for AuthConfig {
             enabled: true,
             api_key_env: "PROXY_API_KEY".to_string(),
             api_key: None,
+            key_source: KeySource::None,
         }
     }
 }

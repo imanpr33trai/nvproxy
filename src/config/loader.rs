@@ -256,6 +256,7 @@ fn apply_env_overrides(cfg: &mut Config) {
     }
     if let Ok(v) = env::var("PROXY_API_KEY") {
         cfg.auth.api_key = Some(v);
+        cfg.auth.key_source = super::KeySource::EnvVar;
     }
     if let Ok(v) = env::var("NVPROXY_MAX_CONCURRENT_REQUESTS") {
         if let Ok(n) = v.parse() {
@@ -291,6 +292,7 @@ fn resolve_secrets(cfg: &mut Config) {
         if let Ok(v) = env::var(env_name) {
             if !v.is_empty() {
                 cfg.auth.api_key = Some(v);
+                cfg.auth.key_source = super::KeySource::NamedEnvVar;
             }
         }
     }
