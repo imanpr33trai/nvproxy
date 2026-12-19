@@ -6,8 +6,21 @@ use std::path::Path;
 use super::Config;
 use crate::errors::Error;
 
-/// Load configuration from an optional path, then apply environment overrides.
+/// Load configuration from an optional path, then apply environment overrides
+/// and validate.
 pub fn load(path: Option<&Path>) -> Result<Config, Error> {
+    let cfg = load_unvalidated(path)?;
+    super::validation::validate(&cfg)?;
+    Ok(cfg)
+}
+
+/// Load configuration from an optional path and apply environment overrides,
+/// WITHOUT validating.
+///
+/// This is used by [`super::load_with_json`], which merges the persistent JSON
+/// configuration before validating once. Validating here would reject a
+/// configuration whose proxy API key is stored in the JSON file (not yet merged).
+pub fn load_unvalidated(path: Option<&Path>) -> Result<Config, Error> {
     let mut cfg = if let Some(p) = path {
         let text = std::fs::read_to_string(p).map_err(|e| {
             Error::BadRequest(format!("failed to read config file {}: {e}", p.display()))
@@ -28,7 +41,6 @@ pub fn load(path: Option<&Path>) -> Result<Config, Error> {
     cfg.source = path.map(|p| p.display().to_string());
     apply_env_overrides(&mut cfg);
     resolve_secrets(&mut cfg);
-    super::validation::validate(&cfg)?;
     Ok(cfg)
 }
 

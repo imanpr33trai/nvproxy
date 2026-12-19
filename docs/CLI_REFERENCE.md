@@ -31,14 +31,20 @@ Flow:
 
 1. Detects whether a configuration already exists.
 2. Asks for the provider name and base URL.
-3. Collects the API key using **hidden input** (never echoed).
-4. Asks for a default model id and a friendly alias.
-5. Validates and persists the configuration.
-6. Prints a safe summary (secrets redacted).
+3. Collects the upstream API key using **hidden input** (never echoed).
+4. Asks for a default model id and a friendly alias (an Anthropic-facing model
+   id is derived automatically for Claude Code discovery).
+5. Asks for the **local proxy API key** that agents present to nvproxy. Leave it
+   blank to generate a secure random key.
+6. Validates and persists the configuration.
+7. Prints a safe summary (secrets redacted) and the agent connection settings.
 
 ```bash
 nvproxy init
 ```
+
+After `init`, start the server with `nvproxy` and point your agents at it using
+the proxy API key generated (or chosen) during init.
 
 ## `nvproxy config`
 
@@ -66,6 +72,21 @@ Validate the configuration file (schema version + referential integrity).
 ```bash
 nvproxy config validate
 ```
+
+### `config set-proxy-key`
+
+Set the local proxy API key that agents must present to authenticate to nvproxy.
+This is the key you use as your agent's API key / auth token (not the NVIDIA
+key). Entered via a hidden prompt, or from stdin with `--key-stdin`.
+
+```bash
+nvproxy config set-proxy-key
+echo "my-key" | nvproxy config set-proxy-key --key-stdin
+```
+
+`nvproxy init` sets this automatically (generating a secure random key if you
+leave the prompt blank), so you normally do not need this command unless you want
+to change the key later.
 
 ## `nvproxy provider`
 

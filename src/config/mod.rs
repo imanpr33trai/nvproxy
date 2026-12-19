@@ -5,7 +5,7 @@ mod merge;
 mod validation;
 
 pub use loader::from_toml;
-pub use merge::{apply_json, reapply_env_overrides};
+pub use merge::{apply_json, apply_proxy_api_key, reapply_env_overrides};
 pub use validation::validate;
 
 use std::collections::BTreeMap;
@@ -198,7 +198,9 @@ pub fn load_with_json(
     path: Option<&Path>,
     json_path: Option<&Path>,
 ) -> Result<Config, crate::errors::Error> {
-    let mut cfg = loader::load(path)?;
+    // Load TOML + env without validating yet: the persistent JSON config may
+    // supply values (notably the proxy API key) that validation depends on.
+    let mut cfg = loader::load_unvalidated(path)?;
 
     // Load the persistent JSON config, if present.
     let json = match json_path {
@@ -208,11 +210,15 @@ pub fn load_with_json(
 
     if let Some(json) = json {
         merge::apply_json(&mut cfg, &json)?;
+        // The persistent proxy API key (if any) fills in when the environment
+        // did not provide one; env still wins.
+        merge::apply_proxy_api_key(&mut cfg, &json);
         // Env overrides must win over the JSON merge.
         merge::reapply_env_overrides(&mut cfg);
-        // Re-validate after merging (the merge can change provider config).
-        validation::validate(&cfg)?;
     }
+
+    // Validate once, after the full merge.
+    validation::validate(&cfg)?;
 
     Ok(cfg)
 }

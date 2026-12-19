@@ -169,6 +169,24 @@ pub fn reapply_env_overrides(cfg: &mut Config) {
     }
 }
 
+/// Apply the local proxy API key from the persistent JSON config.
+///
+/// The `PROXY_API_KEY` environment variable (already resolved into
+/// `cfg.auth.api_key` by the loader) takes precedence: this only sets the key
+/// from JSON when no key was provided by the environment. An empty stored value
+/// is ignored so it never erases a valid env-provided key.
+pub fn apply_proxy_api_key(cfg: &mut Config, json: &JsonConfig) {
+    if cfg.auth.api_key.is_some() {
+        // Env (or TOML) already provided a key; it wins.
+        return;
+    }
+    if let Some(key) = &json.settings.proxy_api_key {
+        if !key.is_empty() {
+            cfg.auth.api_key = Some(key.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +324,46 @@ mod tests {
         if std::env::var("NVIDIA_BASE_URL").is_err() {
             assert_eq!(cfg.provider.nvidia.base_url, "https://from-json/v1");
         }
+    }
+
+    #[test]
+    fn proxy_key_applied_from_json_when_env_absent() {
+        let mut cfg = Config::default();
+        cfg.auth.api_key = None; // simulate no env-provided key
+        let mut json = JsonConfig::empty();
+        json.settings.proxy_api_key = Some("stored-proxy-key".into());
+        apply_proxy_api_key(&mut cfg, &json);
+        assert_eq!(cfg.auth.api_key.as_deref(), Some("stored-proxy-key"));
+    }
+
+    #[test]
+    fn proxy_key_env_wins_over_json() {
+        let mut cfg = Config::default();
+        cfg.auth.api_key = Some("env-proxy-key".into()); // env already set it
+        let mut json = JsonConfig::empty();
+        json.settings.proxy_api_key = Some("stored-proxy-key".into());
+        apply_proxy_api_key(&mut cfg, &json);
+        // Env value must not be overwritten by JSON.
+        assert_eq!(cfg.auth.api_key.as_deref(), Some("env-proxy-key"));
+    }
+
+    #[test]
+    fn proxy_key_empty_json_ignored() {
+        let mut cfg = Config::default();
+        cfg.auth.api_key = None;
+        let mut json = JsonConfig::empty();
+        json.settings.proxy_api_key = Some("".into());
+        apply_proxy_api_key(&mut cfg, &json);
+        // An empty stored key must not be applied.
+        assert_eq!(cfg.auth.api_key, None);
+    }
+
+    #[test]
+    fn proxy_key_absent_json_is_noop() {
+        let mut cfg = Config::default();
+        cfg.auth.api_key = None;
+        let json = JsonConfig::empty();
+        apply_proxy_api_key(&mut cfg, &json);
+        assert_eq!(cfg.auth.api_key, None);
     }
 }

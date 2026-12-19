@@ -31,7 +31,8 @@ Override the location with `--json-config PATH` on any command.
   "settings": {
     "default_provider": "nvidia",
     "default_model": "coding",
-    "auto_start": false
+    "auto_start": false,
+    "proxy_api_key": ""
   },
   "providers": {
     "nvidia": {
@@ -64,6 +65,10 @@ A redacted, validated sample is at `config/config.example.json`.
   (currently `1`).
 - `settings.default_provider`: preferred provider when several exist.
 - `settings.default_model`: model alias used when a request omits `model`.
+- `settings.proxy_api_key`: the local proxy API key that agents present to
+  authenticate to nvproxy. Set by `nvproxy init` or `nvproxy config
+  set-proxy-key`. The `PROXY_API_KEY` environment variable overrides this when
+  present and non-empty.
 - `providers.<name>.base_url`: upstream base URL.
 - `providers.<name>.api_key`: the credential (plaintext locally; see Security).
 - `providers.<name>.enabled`: whether the provider may serve new requests.

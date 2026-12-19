@@ -38,7 +38,10 @@ pub fn validate(cfg: &Config) -> Result<(), Error> {
     // If auth is enabled, a proxy API key must be available.
     if cfg.auth.enabled && cfg.auth.api_key.is_none() {
         return Err(Error::BadRequest(format!(
-            "authentication is enabled but the environment variable {} is not set",
+            "authentication is enabled but no proxy API key is configured. \
+             Fix this by either: (1) running `nvproxy init` to set one up, \
+             (2) running `nvproxy config set-proxy-key`, or \
+             (3) setting the {} environment variable.",
             cfg.auth.api_key_env
         )));
     }

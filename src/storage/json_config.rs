@@ -71,6 +71,12 @@ pub struct Settings {
     /// Reserved for future use (auto-start). Not acted upon in this MVP.
     #[serde(default)]
     pub auto_start: bool,
+    /// The local proxy API key that agents must present. Stored in plaintext
+    /// locally (same documented MVP choice as provider keys); never logged,
+    /// echoed, or returned over HTTP. An empty/absent value means "not set".
+    /// The `PROXY_API_KEY` environment variable overrides this when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_api_key: Option<String>,
 }
 
 /// A provider entry: base URL, credential, and enablement.

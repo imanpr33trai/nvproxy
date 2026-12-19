@@ -265,6 +265,55 @@ fn invalid_command_exits_nonzero() {
 }
 
 #[test]
+fn config_set_proxy_key_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let jp = temp_json_path(&dir);
+    // Set a proxy key via stdin.
+    let mut cmd = Command::new(bin());
+    cmd.arg("--json-config")
+        .arg(&jp)
+        .args(["config", "set-proxy-key", "--key-stdin"]);
+    use std::io::Write;
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"my-proxy-key-123")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+
+    // The key must be persisted in the JSON config.
+    let contents = std::fs::read_to_string(&jp).unwrap();
+    assert!(contents.contains("my-proxy-key-123"));
+    assert!(contents.contains("proxy_api_key"));
+}
+
+#[test]
+fn config_set_proxy_key_rejects_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let jp = temp_json_path(&dir);
+    let mut cmd = Command::new(bin());
+    cmd.arg("--json-config")
+        .arg(&jp)
+        .args(["config", "set-proxy-key", "--key-stdin"]);
+    use std::io::Write;
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"   ").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
 fn model_add_with_anthropic_id() {
     let dir = tempfile::tempdir().unwrap();
     let jp = temp_json_path(&dir);

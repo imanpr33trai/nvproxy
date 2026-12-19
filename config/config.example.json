@@ -3,7 +3,8 @@
   "settings": {
     "default_provider": "nvidia",
     "default_model": "coding",
-    "auto_start": false
+    "auto_start": false,
+    "proxy_api_key": ""
   },
   "providers": {
     "nvidia": {

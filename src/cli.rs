@@ -72,6 +72,15 @@ pub enum ConfigCommand {
     Path,
     /// Validate the configuration file.
     Validate,
+    /// Set the local proxy API key that agents must present.
+    SetProxyKey(SetProxyKey),
+}
+
+#[derive(Debug, Args)]
+pub struct SetProxyKey {
+    /// Read the key from stdin instead of a hidden prompt.
+    #[arg(long)]
+    pub key_stdin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -280,6 +289,18 @@ fn run_config(args: ConfigArgs, path: &Option<PathBuf>) -> Result<(), Error> {
                 "configuration is valid (schema_version {})",
                 cfg.schema_version
             );
+            Ok(())
+        }
+        ConfigCommand::SetProxyKey(a) => {
+            let mut cfg = load_or_empty(path.as_deref())?;
+            let secret = read_secret(a.key_stdin)?;
+            if secret.trim().is_empty() {
+                return Err(Error::BadRequest("proxy API key must not be empty".into()));
+            }
+            cfg.settings.proxy_api_key = Some(secret.trim().to_string());
+            let p = persist(&cfg, path.as_deref())?;
+            println!("proxy API key updated -> {}", p.display());
+            println!("Agents must present this key as their API key / auth token.");
             Ok(())
         }
     }
@@ -682,16 +703,65 @@ fn run_init(path: &Option<PathBuf>) -> Result<(), Error> {
         };
         let mut m = ModelEntry::new(key.clone(), model_id.trim());
         m.description = "Created by nvproxy init".into();
+        // Anthropic-facing id so Claude Code can discover this model. Derive a
+        // sensible default from the alias; the user can override later with
+        // `nvproxy model set`.
+        let anthropic_id = format!("nvproxy-anthropic-{alias}");
+        m.anthropic_model_id = Some(anthropic_id);
+        m.anthropic_display_name = Some(format!("NVProxy {alias} (NVIDIA)"));
         cfg.models.insert(alias.clone(), m);
         cfg.settings.default_model = Some(alias);
     }
 
+    // Local proxy API key. Agents present this key to nvproxy (not the NVIDIA
+    // key). If the user leaves it blank, a secure random key is generated.
+    println!();
+    println!("Local proxy API key (agents use this to authenticate to nvproxy).");
+    println!("Press Enter to generate a secure random key.");
+    let proxy_key_input = prompt_line("Proxy API key: ", "")?;
+    let proxy_key = if proxy_key_input.trim().is_empty() {
+        generate_proxy_key()
+    } else {
+        proxy_key_input.trim().to_string()
+    };
+    cfg.settings.proxy_api_key = Some(proxy_key);
+
     cfg.validate()?;
     let p = persist(&cfg, path.as_deref())?;
+    println!();
     println!("Configuration saved to {}", p.display());
     println!("Summary:");
     print_config_redacted(&cfg);
+
+    // Print the agent configuration so the user knows how to connect.
+    println!();
+    println!("Next steps — point your agents at nvproxy:");
+    println!();
+    println!("  Start the server:");
+    println!("    nvproxy");
+    println!();
+    println!("  OpenAI-compatible agents:");
+    println!("    OPENAI_BASE_URL=http://127.0.0.1:3000/v1");
+    println!("    OPENAI_API_KEY=<the proxy API key above>");
+    println!();
+    println!("  Claude Code (Anthropic Messages):");
+    println!("    ANTHROPIC_BASE_URL=http://127.0.0.1:3000");
+    println!("    ANTHROPIC_AUTH_TOKEN=<the proxy API key above>");
+    println!("    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1");
+    println!();
+    println!("The proxy API key is stored in the configuration file above.");
     Ok(())
+}
+
+/// Generate a secure random proxy API key.
+///
+/// Uses the CSPRNG-backed UUID v4 generator, combining two UUIDs for a
+/// 71-character key with a recognizable prefix. This avoids adding a
+/// dependency while providing ample entropy for a local proxy credential.
+fn generate_proxy_key() -> String {
+    let a = uuid::Uuid::new_v4().simple();
+    let b = uuid::Uuid::new_v4().simple();
+    format!("nvproxy-{a}{b}")
 }
 
 /// Prompt for a line of input with a default.
