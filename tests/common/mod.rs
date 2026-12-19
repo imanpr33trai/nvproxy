@@ -36,6 +36,8 @@ pub struct MockConfig {
     /// If set, the mock returns `error_status` for the first N requests, then
     /// succeeds. Used to test retry behavior.
     pub fail_first_n: Option<usize>,
+    /// If true, stream a tool-call response (for Anthropic tool streaming tests).
+    pub stream_tools: bool,
 }
 
 /// State shared by the mock provider handlers.
@@ -183,6 +185,10 @@ async fn chat_completions(
             .into_response();
     }
 
+    if state.config.stream_tools {
+        return tool_streaming_response();
+    }
+
     if state.config.stream {
         return streaming_response(state.config.interrupt_stream);
     }
@@ -225,6 +231,39 @@ fn streaming_response(interrupt: bool) -> Response {
             // Abruptly terminate without [DONE].
             return;
         }
+        yield Ok(bytes::Bytes::from("data: [DONE]\n\n"));
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// Build a streaming SSE response that emits a tool call with partial JSON
+/// arguments (for Anthropic tool-call streaming tests).
+fn tool_streaming_response() -> Response {
+    let stream = async_stream::stream! {
+        // Role delta → triggers message_start in the translator.
+        yield Ok::<_, std::io::Error>(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+        ));
+        // Tool call start with id + name.
+        yield Ok(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mock_1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+        ));
+        // Partial arguments.
+        yield Ok(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        ));
+        yield Ok(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"src/main.rs\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        ));
+        // Finish with tool_calls.
+        yield Ok(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        ));
         yield Ok(bytes::Bytes::from("data: [DONE]\n\n"));
     };
 

@@ -61,8 +61,12 @@ pub fn apply_json(cfg: &mut Config, json: &JsonConfig) -> Result<usize, Error> {
         }
     }
 
-    // Build the alias map from enabled models whose provider is enabled.
+    // Build the alias map from enabled models whose provider is enabled. Also
+    // populate the Anthropic-facing id maps for `/v1/messages` and discovery.
     let mut aliases = std::collections::BTreeMap::new();
+    let mut anthropic_aliases = std::collections::BTreeMap::new();
+    let mut anthropic_display_names = std::collections::BTreeMap::new();
+    let mut anthropic_descriptions = std::collections::BTreeMap::new();
     let mut contributed = 0usize;
     for (alias, model) in &json.models {
         if !model.enabled {
@@ -76,11 +80,25 @@ pub fn apply_json(cfg: &mut Config, json: &JsonConfig) -> Result<usize, Error> {
         }
         aliases.insert(alias.clone(), model.model_id.clone());
         contributed += 1;
+
+        // Anthropic-facing mapping (only for enabled models).
+        if let Some(aid) = &model.anthropic_model_id {
+            anthropic_aliases.insert(aid.clone(), model.model_id.clone());
+            if let Some(name) = &model.anthropic_display_name {
+                anthropic_display_names.insert(aid.clone(), name.clone());
+            }
+            if !model.description.is_empty() {
+                anthropic_descriptions.insert(aid.clone(), model.description.clone());
+            }
+        }
     }
 
     if !aliases.is_empty() {
         cfg.models.aliases = aliases;
     }
+    cfg.models.anthropic_aliases = anthropic_aliases;
+    cfg.models.anthropic_display_names = anthropic_display_names;
+    cfg.models.anthropic_descriptions = anthropic_descriptions;
 
     // Default model: use the JSON default if it resolved to an enabled model.
     if let Some(default_alias) = &json.settings.default_model {

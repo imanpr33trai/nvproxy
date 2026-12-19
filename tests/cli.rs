@@ -265,6 +265,74 @@ fn invalid_command_exits_nonzero() {
 }
 
 #[test]
+fn model_add_with_anthropic_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let jp = temp_json_path(&dir);
+    run_with_json(&["provider", "add", "nvidia", "https://x/v1"], &jp);
+
+    let (_o, e, code) = run_with_json(
+        &[
+            "model",
+            "add",
+            "coding",
+            "--provider",
+            "nvidia",
+            "--model-id",
+            "m1",
+            "--anthropic-model-id",
+            "nvproxy-anthropic-coding",
+            "--anthropic-display-name",
+            "NVProxy Coding (NVIDIA)",
+        ],
+        &jp,
+    );
+    assert_eq!(code, 0, "stderr: {e}");
+
+    // The anthropic id must be persisted.
+    let contents = std::fs::read_to_string(&jp).unwrap();
+    assert!(contents.contains("nvproxy-anthropic-coding"));
+    assert!(contents.contains("NVProxy Coding (NVIDIA)"));
+}
+
+#[test]
+fn model_add_duplicate_anthropic_id_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let jp = temp_json_path(&dir);
+    run_with_json(&["provider", "add", "nvidia", "https://x/v1"], &jp);
+    run_with_json(
+        &[
+            "model",
+            "add",
+            "coding",
+            "--provider",
+            "nvidia",
+            "--model-id",
+            "m1",
+            "--anthropic-model-id",
+            "nvproxy-anthropic-coding",
+        ],
+        &jp,
+    );
+    // A second model with the same anthropic id must be rejected.
+    let (_o, stderr, code) = run_with_json(
+        &[
+            "model",
+            "add",
+            "fast",
+            "--provider",
+            "nvidia",
+            "--model-id",
+            "m2",
+            "--anthropic-model-id",
+            "nvproxy-anthropic-coding",
+        ],
+        &jp,
+    );
+    assert_ne!(code, 0);
+    assert!(stderr.contains("duplicate anthropic_model_id"));
+}
+
+#[test]
 fn disable_then_enable_model() {
     let dir = tempfile::tempdir().unwrap();
     let jp = temp_json_path(&dir);

@@ -5,16 +5,25 @@ tool-call support, streaming behavior, and known limitations.
 
 ## Compatibility matrix
 
-| Inbound protocol | Endpoint | Status | Streaming | Non-streaming | Tool calls |
+| Protocol | Endpoint | Status | Streaming | Non-streaming | Tool calls |
 |---|---|---|---|---|---|
-| OpenAI Chat Completions | `POST /v1/chat/completions` | **Implemented** | Yes | Yes | Yes |
-| OpenAI Responses | `POST /v1/responses` | Not implemented | — | — | — |
-| Anthropic Messages | `POST /v1/messages` | Not implemented | — | — | — |
+| OpenAI Chat Completions | `POST /v1/chat/completions` | **Existing** | Yes | Yes | Yes |
+| Anthropic Messages | `POST /v1/messages` | **New implementation** | Yes | Yes | Yes |
+| Anthropic model discovery | `GET /v1/models` | **New compatibility** | — | — | — |
+| Anthropic token counting | `POST /v1/messages/count_tokens` | Optional/unavailable | — | — | — |
+| Claude Code connection warming | `GET/HEAD /api/hello` | **New** | — | — | — |
+| OpenAI Responses | `POST /v1/responses` | Existing status retained (not implemented) | — | — | — |
 
-> **Scope rule**: only the OpenAI Chat Completions adapter is registered. The
-> Responses and Anthropic adapters are explicit stubs that return an error
-> rather than pretending to support a protocol. They will be implemented after
-> real agent protocol inspection (see Phase 6 of the plan).
+> **Scope rule**: the OpenAI Chat Completions and Anthropic Messages adapters
+> are both registered and share one server, NVIDIA client, config, auth,
+> concurrency, and metrics system. The OpenAI Responses adapter remains an
+> explicit stub that returns an error rather than pretending to support the
+> protocol.
+
+The Anthropic Messages adapter translates between the Anthropic protocol and
+NVIDIA Chat Completions in both directions, including streaming SSE and tool
+calls. See [docs/ANTHROPIC_COMPATIBILITY.md](ANTHROPIC_COMPATIBILITY.md) for the
+full feature set, translation tables, and limitations.
 
 ## Endpoints
 
@@ -22,8 +31,11 @@ tool-call support, streaming behavior, and known limitations.
 |---|---|---|---|
 | GET | `/health` | No | Liveness. |
 | GET | `/ready` | No | Readiness and configuration validation. |
-| GET | `/v1/models` | Yes | Configured model aliases and default. |
+| GET | `/v1/models` | Yes | Model listing (OpenAI or Anthropic format). |
 | POST | `/v1/chat/completions` | Yes | OpenAI-compatible chat proxy. |
+| POST | `/v1/messages` | Yes | Anthropic Messages API (Claude Code). |
+| POST | `/v1/messages/count_tokens` | Yes | Anthropic token counting (unavailable). |
+| GET/HEAD | `/api/hello` | No | Claude Code connection warming. |
 | GET | `/metrics` | No | Operational metrics. |
 
 ## OpenAI Chat Completions

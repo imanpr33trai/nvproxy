@@ -131,6 +131,13 @@ pub struct ModelEntry {
     /// Optional default sampling parameters (temperature, top_p, ...).
     #[serde(default)]
     pub parameters: BTreeMap<String, serde_json::Value>,
+    /// Optional Anthropic-facing model id (for Claude Code model discovery and
+    /// `/v1/messages` requests). Backward-compatible optional field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_model_id: Option<String>,
+    /// Optional Anthropic-facing display name (for model discovery listings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_display_name: Option<String>,
 }
 
 impl ModelEntry {
@@ -142,6 +149,8 @@ impl ModelEntry {
             description: String::new(),
             enabled: true,
             parameters: BTreeMap::new(),
+            anthropic_model_id: None,
+            anthropic_display_name: None,
         }
     }
 }
@@ -188,7 +197,10 @@ impl JsonConfig {
             )));
         }
 
-        // Every model must reference an existing provider.
+        // Every model must reference an existing provider. Anthropic-facing ids
+        // must be unique across models so discovery and resolution are unambiguous.
+        let mut seen_anthropic_ids: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for (alias, model) in &self.models {
             if alias.trim().is_empty() {
                 return Err(Error::BadRequest("model alias must not be empty".into()));
@@ -203,6 +215,18 @@ impl JsonConfig {
                     "model '{alias}' references unknown provider '{}'",
                     model.provider
                 )));
+            }
+            if let Some(aid) = &model.anthropic_model_id {
+                if aid.trim().is_empty() {
+                    return Err(Error::BadRequest(format!(
+                        "model '{alias}' has an empty anthropic_model_id"
+                    )));
+                }
+                if !seen_anthropic_ids.insert(aid.clone()) {
+                    return Err(Error::BadRequest(format!(
+                        "duplicate anthropic_model_id '{aid}' (must be unique)"
+                    )));
+                }
             }
         }
 
@@ -243,16 +267,9 @@ mod tests {
                 default_model: None,
             },
         );
-        cfg.models.insert(
-            "coding".into(),
-            ModelEntry {
-                provider: "nvidia".into(),
-                model_id: "nvidia-model".into(),
-                description: "Coding".into(),
-                enabled: true,
-                parameters: BTreeMap::new(),
-            },
-        );
+        let mut coding = ModelEntry::new("nvidia", "nvidia-model");
+        coding.description = "Coding".into();
+        cfg.models.insert("coding".into(), coding);
         cfg.settings.default_model = Some("coding".into());
         cfg
     }

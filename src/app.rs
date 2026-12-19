@@ -24,6 +24,17 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::post(routes::chat_completions),
         )
         .route("/v1/models", axum::routing::get(routes::models))
+        // Anthropic Messages API (Claude Code).
+        .route("/v1/messages", axum::routing::post(routes::messages))
+        .route(
+            "/v1/messages/count_tokens",
+            axum::routing::post(routes::count_tokens),
+        )
+        // Claude Code connection-warming endpoint.
+        .route(
+            "/api/hello",
+            axum::routing::head(routes::hello).get(routes::hello),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             request_id_mw,

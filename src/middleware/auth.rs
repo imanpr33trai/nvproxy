@@ -17,22 +17,49 @@ use crate::state::AppState;
 /// the state being present in request extensions. Public endpoints (health,
 /// readiness, metrics) are exempt from authentication.
 pub async fn require_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
     // Public endpoints do not require authentication.
-    if is_public_path(request.uri().path()) {
+    if is_public_path(&path) {
         return next.run(request).await;
     }
     match authenticate(&state, &request) {
         Ok(()) => next.run(request).await,
-        Err(err) => err.into_response(),
+        Err(err) => {
+            // Return the error in the format expected by the client protocol:
+            // Anthropic-format for Anthropic routes, OpenAI-format otherwise.
+            if is_anthropic_path(&path) {
+                anthropic_error_response(err)
+            } else {
+                err.into_response()
+            }
+        }
     }
+}
+
+/// Whether a path belongs to the Anthropic Messages API.
+fn is_anthropic_path(path: &str) -> bool {
+    path == "/v1/messages" || path.starts_with("/v1/messages/")
+}
+
+/// Build an Anthropic-format authentication error response.
+fn anthropic_error_response(err: crate::errors::Error) -> Response {
+    use axum::response::IntoResponse;
+    let status = err.status();
+    let body = axum::Json(err.to_anthropic_error());
+    (status, body).into_response()
 }
 
 /// Whether a path is a public (unauthenticated) endpoint.
 fn is_public_path(path: &str) -> bool {
-    matches!(path, "/health" | "/ready" | "/metrics")
+    matches!(path, "/health" | "/ready" | "/metrics" | "/api/hello")
 }
 
 /// Perform the authentication check, returning `Ok(())` on success.
+///
+/// Accepts either an `Authorization: Bearer <key>` header or an `x-api-key:
+/// <key>` header (both are used by Claude Code gateways). If both are present
+/// they must agree; conflicting credentials are rejected. Comparison is
+/// constant-time.
 pub fn authenticate(state: &AppState, request: &Request) -> Result<(), Error> {
     // If auth is disabled, pass through.
     if !state.config.auth.enabled {
@@ -44,13 +71,28 @@ pub fn authenticate(state: &AppState, request: &Request) -> Result<(), Error> {
         .proxy_api_key()
         .ok_or(Error::AuthNotConfigured)?;
 
-    // Extract the bearer token from the Authorization header.
-    let provided = request
+    // Bearer token from the Authorization header.
+    let bearer = request
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(extract_bearer);
 
+    // API key from the x-api-key header.
+    let api_key = request
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok());
+
+    // If both credentials are supplied, they must agree (reject conflicts).
+    if let (Some(b), Some(k)) = (bearer, api_key) {
+        if !constant_time_eq(b, k) {
+            return Err(Error::Unauthorized);
+        }
+    }
+
+    // Validate whichever credential is present.
+    let provided = bearer.or(api_key);
     match provided {
         Some(token) if constant_time_eq(token, expected) => Ok(()),
         _ => Err(Error::Unauthorized),

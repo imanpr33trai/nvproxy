@@ -138,6 +138,13 @@ pub struct ModelsConfig {
     pub aliases: BTreeMap<String, String>,
     /// If true, reject requests whose model is not a known alias/default.
     pub strict: bool,
+    /// Anthropic-facing model id -> upstream model id (for `/v1/messages`).
+    /// Populated from the JSON config's `anthropic_model_id` fields.
+    pub anthropic_aliases: BTreeMap<String, String>,
+    /// Anthropic-facing model id -> display name (for model discovery).
+    pub anthropic_display_names: BTreeMap<String, String>,
+    /// Anthropic-facing model id -> description (for model discovery).
+    pub anthropic_descriptions: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]

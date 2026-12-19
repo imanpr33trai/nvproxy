@@ -182,12 +182,42 @@ cargo run --release -- --print-config
 
 ## Agent configuration examples
 
+### OpenAI-compatible clients
+
 Point an OpenAI-compatible agent at the proxy:
 
 ```env
 OPENAI_BASE_URL=http://127.0.0.1:3000/v1
 OPENAI_API_KEY=local-dev-key
 ```
+
+### Claude Code (Anthropic Messages API)
+
+Claude Code speaks the Anthropic Messages protocol. Note the **different base URL
+convention**: Claude Code appends `/v1/messages` itself, so point it at the
+server **root** (no `/v1`):
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:3000"
+export ANTHROPIC_AUTH_TOKEN="local-dev-key"     # the PROXY key, not the NVIDIA key
+unset ANTHROPIC_API_KEY
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+claude
+```
+
+PowerShell:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:3000"
+$env:ANTHROPIC_AUTH_TOKEN = "local-dev-key"
+$env:CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = "1"
+Remove-Item Env:ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
+claude
+```
+
+Select a configured Anthropic-facing model with `/model` inside Claude Code.
+See [docs/ANTHROPIC_COMPATIBILITY.md](docs/ANTHROPIC_COMPATIBILITY.md) for the
+supported feature set and limitations.
 
 The exact variable names depend on the agent; the key idea is that the agent's
 base URL points at `nvproxy` and its API key is the **proxy** key (not the
@@ -199,12 +229,16 @@ NVIDIA key).
 |---|---|---|
 | GET | `/health` | Liveness (no upstream call) |
 | GET | `/ready` | Readiness and configuration validation |
-| GET | `/v1/models` | Configured model aliases and default |
+| GET | `/v1/models` | Model listing (OpenAI or Anthropic format) |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat proxy |
+| POST | `/v1/messages` | Anthropic Messages API (Claude Code) |
+| POST | `/v1/messages/count_tokens` | Anthropic token counting (unavailable) |
+| GET/HEAD | `/api/hello` | Claude Code connection warming |
 | GET | `/metrics` | Lightweight operational metrics |
 
-See [`docs/API_COMPATIBILITY.md`](docs/API_COMPATIBILITY.md) for supported
-fields and limitations.
+See [`docs/API_COMPATIBILITY.md`](docs/API_COMPATIBILITY.md) and
+[`docs/ANTHROPIC_COMPATIBILITY.md`](docs/ANTHROPIC_COMPATIBILITY.md) for
+supported fields and limitations.
 
 ## Security considerations
 
@@ -268,6 +302,7 @@ See [docs/RELEASES.md](docs/RELEASES.md) and
 - [JSON Configuration](docs/JSON_CONFIGURATION.md) — persistent provider/model storage.
 - [CLI Reference](docs/CLI_REFERENCE.md) — all management commands.
 - [API Compatibility](docs/API_COMPATIBILITY.md) — supported protocols and fields.
+- [Anthropic / Claude Code Compatibility](docs/ANTHROPIC_COMPATIBILITY.md) — Messages API, streaming, tool use.
 - [Security](docs/SECURITY.md) — authentication and credential isolation.
 - [Benchmarks](docs/BENCHMARKS.md) — measured memory and throughput.
 - [Releases](docs/RELEASES.md) — versioning and release process.

@@ -189,6 +189,37 @@ impl Error {
             }
         })
     }
+
+    /// The Anthropic error `type` for this error, mapped from the HTTP status
+    /// and error category per the Anthropic error contract.
+    pub fn anthropic_error_type(&self) -> &'static str {
+        match self.status().as_u16() {
+            400 => "invalid_request_error",
+            401 => "authentication_error",
+            403 => "permission_error",
+            404 => "not_found_error",
+            413 => "request_too_large",
+            429 => "rate_limit_error",
+            503 => "overloaded_error",
+            504 => "timeout_error",
+            // 500, 502 and anything else map to api_error.
+            _ => "api_error",
+        }
+    }
+
+    /// Render this error as an Anthropic-compatible JSON error response.
+    ///
+    /// Never reveals NVIDIA API keys, stack traces, or internal details; the
+    /// message is the same sanitized client message used for OpenAI errors.
+    pub fn to_anthropic_error(&self) -> Value {
+        json!({
+            "type": "error",
+            "error": {
+                "type": self.anthropic_error_type(),
+                "message": self.client_message(),
+            }
+        })
+    }
 }
 
 /// Trim and sanitize an upstream error body so we never leak internal details.

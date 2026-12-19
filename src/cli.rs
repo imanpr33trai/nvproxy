@@ -169,6 +169,13 @@ pub struct AddModel {
     /// Optional description.
     #[arg(long)]
     pub description: Option<String>,
+    /// Optional Anthropic-facing model id (for Claude Code). Must contain
+    /// "claude" or "anthropic" to be retained by Claude Code discovery.
+    #[arg(long)]
+    pub anthropic_model_id: Option<String>,
+    /// Optional Anthropic-facing display name (for model discovery).
+    #[arg(long)]
+    pub anthropic_display_name: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -184,6 +191,12 @@ pub struct SetModel {
     /// New description (optional).
     #[arg(long)]
     pub description: Option<String>,
+    /// New Anthropic-facing model id (optional).
+    #[arg(long)]
+    pub anthropic_model_id: Option<String>,
+    /// New Anthropic-facing display name (optional).
+    #[arg(long)]
+    pub anthropic_display_name: Option<String>,
 }
 
 /// Load the JSON config, or an empty one if it does not exist.
@@ -474,6 +487,21 @@ fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
             }
             let mut entry = ModelEntry::new(a.provider.to_lowercase(), a.model_id);
             entry.description = a.description.unwrap_or_default();
+            entry.anthropic_model_id = a.anthropic_model_id.filter(|s| !s.trim().is_empty());
+            entry.anthropic_display_name =
+                a.anthropic_display_name.filter(|s| !s.trim().is_empty());
+            // Validate uniqueness of the Anthropic id before inserting.
+            if let Some(aid) = &entry.anthropic_model_id {
+                let dup = cfg
+                    .models
+                    .values()
+                    .any(|m| m.anthropic_model_id.as_deref() == Some(aid.as_str()));
+                if dup {
+                    return Err(Error::BadRequest(format!(
+                        "duplicate anthropic_model_id '{aid}' (must be unique)"
+                    )));
+                }
+            }
             cfg.models.insert(alias, entry);
             let p = persist(&cfg, path.as_deref())?;
             println!("added model -> {}", p.display());
@@ -482,6 +510,25 @@ fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
         ModelCommand::Set(a) => {
             let mut cfg = load_or_empty(path.as_deref())?;
             let alias = a.alias.trim().to_string();
+            if !cfg.models.contains_key(&alias) {
+                return Err(Error::BadRequest(format!("unknown model '{alias}'")));
+            }
+
+            // Compute the new anthropic id and validate uniqueness BEFORE taking
+            // a mutable borrow of the model entry.
+            let anthropic_id_provided = a.anthropic_model_id.is_some();
+            let new_anthropic_id = a.anthropic_model_id.filter(|s| !s.trim().is_empty());
+            if let Some(aid) = &new_anthropic_id {
+                let dup = cfg.models.iter().any(|(k, m)| {
+                    k != &alias && m.anthropic_model_id.as_deref() == Some(aid.as_str())
+                });
+                if dup {
+                    return Err(Error::BadRequest(format!(
+                        "duplicate anthropic_model_id '{aid}' (must be unique)"
+                    )));
+                }
+            }
+
             let entry = cfg
                 .models
                 .get_mut(&alias)
@@ -501,6 +548,13 @@ fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
             }
             if let Some(description) = a.description {
                 entry.description = description;
+            }
+            if anthropic_id_provided {
+                entry.anthropic_model_id = new_anthropic_id;
+            }
+            if a.anthropic_display_name.is_some() {
+                entry.anthropic_display_name =
+                    a.anthropic_display_name.filter(|s| !s.trim().is_empty());
             }
             let p = persist(&cfg, path.as_deref())?;
             println!("updated model '{alias}' -> {}", p.display());

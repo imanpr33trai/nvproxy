@@ -46,6 +46,8 @@ Override the location with `--json-config PATH` on any command.
     "coding": {
       "provider": "nvidia",
       "model_id": "nvidia-model-name",
+      "anthropic_model_id": "nvproxy-anthropic-coding",
+      "anthropic_display_name": "NVProxy Coding (NVIDIA)",
       "description": "Coding model",
       "enabled": true,
       "parameters": { "temperature": 0.2, "top_p": 0.9 }
@@ -67,8 +69,17 @@ A redacted, validated sample is at `config/config.example.json`.
 - `providers.<name>.enabled`: whether the provider may serve new requests.
 - `models.<alias>.provider`: the provider this alias routes to (must exist).
 - `models.<alias>.model_id`: the upstream model id.
+- `models.<alias>.anthropic_model_id`: optional Anthropic-facing model id used
+  by Claude Code (`/v1/messages` and model discovery). Must be unique across
+  models. Claude Code retains only ids containing `claude` or `anthropic`.
+- `models.<alias>.anthropic_display_name`: optional display name for the
+  Anthropic model-discovery listing.
 - `models.<alias>.enabled`: whether the alias may serve new requests.
 - `models.<alias>.parameters`: optional default sampling parameters.
+
+The `anthropic_model_id` and `anthropic_display_name` fields are backward-
+compatible optional additions; existing configurations without them continue to
+work unchanged.
 
 Unknown fields are ignored on read (forward-compatible).
 

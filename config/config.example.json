@@ -18,6 +18,8 @@
     "coding": {
       "provider": "nvidia",
       "model_id": "meta/llama-3.1-70b-instruct",
+      "anthropic_model_id": "nvproxy-anthropic-coding",
+      "anthropic_display_name": "NVProxy Coding (NVIDIA)",
       "description": "Coding model",
       "enabled": true,
       "parameters": {
@@ -28,6 +30,8 @@
     "fast": {
       "provider": "nvidia",
       "model_id": "meta/llama-3.1-8b-instruct",
+      "anthropic_model_id": "nvproxy-anthropic-fast",
+      "anthropic_display_name": "NVProxy Fast (NVIDIA)",
       "description": "Fast model",
       "enabled": true,
       "parameters": {}
