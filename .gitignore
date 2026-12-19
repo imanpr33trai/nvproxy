@@ -1,0 +1,24 @@
+# Build artifacts
+/target
+
+# Local cargo cross-compilation config (host-specific linkers/runners).
+# CI generates its own as needed; this is a local development aid only.
+/.cargo/
+
+# Local environment and credentials — never commit these.
+.env
+.env.*
+!.env.example
+
+# Local runtime TOML configuration (the example is tracked).
+config/config.toml
+
+# Persistent JSON configuration contains API keys — never commit it.
+# Only the example schema is tracked.
+config.json
+**/config.json
+!config/config.example.json
+
+# Local editor / OS cruft
+*.tmp
+.DS_Store

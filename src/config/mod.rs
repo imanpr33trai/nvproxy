@@ -1,0 +1,211 @@
+//! Configuration loading, validation, and environment overrides.
+
+mod loader;
+mod merge;
+mod validation;
+
+pub use loader::from_toml;
+pub use merge::{apply_json, reapply_env_overrides};
+pub use validation::validate;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Top-level configuration.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub provider: ProviderConfig,
+    pub auth: AuthConfig,
+    pub retry: RetryConfig,
+    pub models: ModelsConfig,
+    pub logging: LoggingConfig,
+    /// Path the config was loaded from, for diagnostics.
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub max_concurrent_requests: usize,
+    pub max_request_body_bytes: usize,
+    pub overload_timeout_ms: u64,
+    /// Total wall-clock timeout for a non-streaming upstream request, in ms.
+    pub request_timeout_ms: u64,
+    /// Timeout waiting for a streaming response to begin, in ms.
+    pub stream_idle_timeout_ms: u64,
+    /// Whether to bind only loopback and allow disabling auth.
+    pub allow_insecure_bind: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 3000,
+            max_concurrent_requests: 16,
+            max_request_body_bytes: 10 * 1024 * 1024,
+            overload_timeout_ms: 1000,
+            request_timeout_ms: 120_000,
+            stream_idle_timeout_ms: 300_000,
+            allow_insecure_bind: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProviderConfig {
+    pub nvidia: NvidiaConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct NvidiaConfig {
+    pub base_url: String,
+    /// Optional explicit chat-completions URL override.
+    pub chat_completions_url: Option<String>,
+    /// Name of the environment variable holding the NVIDIA API key.
+    pub api_key_env: String,
+    /// Resolved API key (populated at load time from the env var). Never logged.
+    pub api_key: Option<String>,
+    pub connect_timeout_ms: u64,
+    /// Whether the provider is configured with a usable API key.
+    pub configured: bool,
+}
+
+impl Default for NvidiaConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+            chat_completions_url: None,
+            api_key_env: "NVIDIA_API_KEY".to_string(),
+            api_key: None,
+            connect_timeout_ms: 10_000,
+            configured: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    pub enabled: bool,
+    /// Name of the env var holding the proxy API key.
+    pub api_key_env: String,
+    /// Resolved proxy API key. Never logged.
+    pub api_key: Option<String>,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            api_key_env: "PROXY_API_KEY".to_string(),
+            api_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RetryConfig {
+    pub enabled: bool,
+    pub max_attempts: usize,
+    pub retry_429: bool,
+    pub retry_502: bool,
+    pub retry_503: bool,
+    pub retry_504: bool,
+    pub max_elapsed_ms: u64,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_attempts: 2,
+            retry_429: true,
+            retry_502: true,
+            retry_503: true,
+            retry_504: true,
+            max_elapsed_ms: 30_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelsConfig {
+    /// Default upstream model when the request omits `model`.
+    pub default_model: Option<String>,
+    /// Alias -> upstream model id.
+    pub aliases: BTreeMap<String, String>,
+    /// If true, reject requests whose model is not a known alias/default.
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoggingConfig {
+    pub level: String,
+    pub format: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            format: "pretty".to_string(),
+        }
+    }
+}
+
+impl Config {
+    /// Whether the host binds to a loopback address.
+    pub fn is_loopback(&self) -> bool {
+        let h = self.server.host.trim();
+        h == "127.0.0.1" || h == "::1" || h == "localhost" || h == "*" || h.is_empty()
+    }
+
+    /// Resolve the effective proxy API key (already loaded from env).
+    pub fn proxy_api_key(&self) -> Option<&str> {
+        self.auth.api_key.as_deref()
+    }
+
+    /// Resolve the effective NVIDIA API key (already loaded from env).
+    pub fn nvidia_api_key(&self) -> Option<&str> {
+        self.provider.nvidia.api_key.as_deref()
+    }
+}
+
+/// Load configuration from an optional TOML file path, applying env overrides.
+pub fn load(path: Option<&Path>) -> Result<Config, crate::errors::Error> {
+    loader::load(path)
+}
+
+/// Load configuration with the full precedence chain:
+///
+/// 1. TOML file (or defaults) + environment overrides (via [`load`]).
+/// 2. Persistent JSON configuration merged on top (providers + models).
+/// 3. Environment overrides re-applied so they win over JSON.
+///
+/// `json_path` selects an explicit JSON config file; `None` uses the platform
+/// default location. If no JSON config exists, the TOML/env configuration is
+/// returned unchanged.
+pub fn load_with_json(
+    path: Option<&Path>,
+    json_path: Option<&Path>,
+) -> Result<Config, crate::errors::Error> {
+    let mut cfg = loader::load(path)?;
+
+    // Load the persistent JSON config, if present.
+    let json = match json_path {
+        Some(p) => crate::storage::store::load_from(p)?,
+        None => crate::storage::store::load()?,
+    };
+
+    if let Some(json) = json {
+        merge::apply_json(&mut cfg, &json)?;
+        // Env overrides must win over the JSON merge.
+        merge::reapply_env_overrides(&mut cfg);
+        // Re-validate after merging (the merge can change provider config).
+        validation::validate(&cfg)?;
+    }
+
+    Ok(cfg)
+}

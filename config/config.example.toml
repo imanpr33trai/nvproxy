@@ -1,0 +1,52 @@
+# nvproxy example configuration.
+#
+# Copy to config/config.toml and adjust. Environment variables override these
+# values (see docs/CONFIGURATION.md).
+
+[server]
+host = "127.0.0.1"
+port = 3000
+max_concurrent_requests = 16
+max_request_body_bytes = 10485760
+overload_timeout_ms = 1000
+request_timeout_ms = 120000
+stream_idle_timeout_ms = 300000
+# Allow binding a non-loopback address without authentication. Unsafe.
+allow_insecure_bind = false
+
+[provider.nvidia]
+base_url = "https://integrate.api.nvidia.com/v1"
+# Optional explicit chat-completions URL override.
+# chat_completions_url = "https://integrate.api.nvidia.com/v1/chat/completions"
+api_key_env = "NVIDIA_API_KEY"
+connect_timeout_ms = 10000
+
+[auth]
+enabled = true
+api_key_env = "PROXY_API_KEY"
+
+[retry]
+# Retries are disabled by default. Enable only after understanding the
+# duplicate-generation risk for non-idempotent requests.
+enabled = false
+max_attempts = 2
+retry_429 = true
+retry_502 = true
+retry_503 = true
+retry_504 = true
+max_elapsed_ms = 30000
+
+[models]
+# Default upstream model used when a request omits `model`.
+default = "meta/llama-3.1-70b-instruct"
+# Reject requests whose model is not a known alias/default.
+strict = false
+
+[models.aliases]
+fast = "meta/llama-3.1-8b-instruct"
+coding = "meta/llama-3.1-70b-instruct"
+reasoning = "meta/llama-3.1-70b-instruct"
+
+[logging]
+level = "info"
+format = "pretty"

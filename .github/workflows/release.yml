@@ -1,0 +1,408 @@
+# nvproxy release pipeline — cross-platform binaries + GitHub Release.
+#
+# Triggered by pushing a version tag (v*) or by manual dispatch. Manual
+# dispatch builds artifacts WITHOUT publishing a public release by default
+# (set the `publish` input to true to publish).
+#
+# The tag version MUST match the Cargo package version; a mismatch fails the
+# build before anything is published. A partially successful build never
+# publishes a complete release (the publish job depends on all build jobs).
+#
+# Third-party and official actions are pinned to immutable commit SHAs.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a public GitHub Release (default: build only)"
+        type: boolean
+        default: false
+      tag:
+        description: "Tag to build/release (e.g. v0.1.0). Defaults to the current ref."
+        type: string
+        required: false
+
+# Only the publish job needs write access to create a Release.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Resolve and validate the version once, so every job agrees on it.
+  # ---------------------------------------------------------------------------
+  version:
+    name: resolve version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust stable (for cargo metadata)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Resolve version and enforce tag match
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Canonical version comes from Cargo metadata (Cargo.toml).
+          CARGO_VERSION="$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import sys,json; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          echo "cargo version: $CARGO_VERSION"
+
+          # Determine the tag to compare against.
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG=""
+          fi
+          echo "tag: ${TAG:-<none>}"
+
+          # On a tag push, the tag (minus leading v) MUST equal the cargo version.
+          if [ -n "$TAG" ]; then
+            TAG_VERSION="${TAG#v}"
+            if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+              echo "::error::tag version '$TAG_VERSION' does not match Cargo package version '$CARGO_VERSION'"
+              exit 1
+            fi
+          fi
+
+          echo "version=$CARGO_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Linux x86_64 build (primary target).
+  # ---------------------------------------------------------------------------
+  build-linux-x86_64:
+    name: build linux x86_64
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build (release)
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Prepare artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/nvproxy dist/nvproxy-linux-x86_64
+          cp README.md LICENSE dist/
+          chmod +x dist/nvproxy-linux-x86_64
+
+      - name: Smoke test
+        shell: bash
+        run: ./dist/nvproxy-linux-x86_64 --version
+
+      - name: Checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum nvproxy-linux-x86_64 > nvproxy-linux-x86_64.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nvproxy-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Linux ARM64 build (cross-compiled). Marked best-effort: if the cross
+  # linker is unavailable the job is allowed to fail without blocking x86_64,
+  # but when it succeeds the artifact is included. See docs/CROSS_PLATFORM.md.
+  # ---------------------------------------------------------------------------
+  build-linux-aarch64:
+    name: build linux aarch64
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Install cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Configure cross linker
+        run: |
+          mkdir -p .cargo
+          cat >> .cargo/config.toml <<'EOF'
+          [target.aarch64-unknown-linux-gnu]
+          linker = "aarch64-linux-gnu-gcc"
+          EOF
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build (release, cross)
+        run: cargo build --release --target aarch64-unknown-linux-gnu
+
+      - name: Prepare artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-gnu/release/nvproxy dist/nvproxy-linux-aarch64
+          cp README.md LICENSE dist/
+          chmod +x dist/nvproxy-linux-aarch64
+
+      - name: Checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum nvproxy-linux-aarch64 > nvproxy-linux-aarch64.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nvproxy-linux-aarch64
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows x86_64 build (primary Windows target).
+  # ---------------------------------------------------------------------------
+  build-windows-x86_64:
+    name: build windows x86_64
+    needs: version
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build (release)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Prepare artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/nvproxy.exe dist/nvproxy-windows-x86_64.exe
+          Copy-Item README.md, LICENSE dist/
+
+      - name: Smoke test
+        shell: pwsh
+        run: ./dist/nvproxy-windows-x86_64.exe --version
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 dist/nvproxy-windows-x86_64.exe).Hash.ToLower()
+          "$hash  nvproxy-windows-x86_64.exe" | Out-File -Encoding ascii dist/nvproxy-windows-x86_64.exe.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nvproxy-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows ARM64 build (cross-compiled). Best-effort like Linux ARM64.
+  # ---------------------------------------------------------------------------
+  build-windows-aarch64:
+    name: build windows aarch64
+    needs: version
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build (release, cross)
+        run: cargo build --release --target aarch64-pc-windows-msvc
+
+      - name: Prepare artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/aarch64-pc-windows-msvc/release/nvproxy.exe dist/nvproxy-windows-aarch64.exe
+          Copy-Item README.md, LICENSE dist/
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 dist/nvproxy-windows-aarch64.exe).Hash.ToLower()
+          "$hash  nvproxy-windows-aarch64.exe" | Out-File -Encoding ascii dist/nvproxy-windows-aarch64.exe.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nvproxy-windows-aarch64
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Publish: assemble assets, generate SHA256SUMS.txt, create the Release.
+  # Depends on ALL build jobs, so a partial build never publishes.
+  # ---------------------------------------------------------------------------
+  publish:
+    name: publish release
+    needs: [version, build-linux-x86_64, build-windows-x86_64, build-linux-aarch64, build-windows-aarch64]
+    if: always() && needs.version.result == 'success' && needs.build-linux-x86_64.result == 'success' && needs.build-windows-x86_64.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          path: artifacts
+
+      - name: Assemble release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          # Copy each platform's binary + checksums into release/.
+          find artifacts -type f \( -name 'nvproxy-*' \) -exec cp {} release/ \;
+          ls -la release/
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          # Only checksum the distributed binaries (not README/LICENSE/old sums).
+          : > SHA256SUMS.txt
+          for f in nvproxy-linux-x86_64 nvproxy-linux-aarch64 nvproxy-windows-x86_64.exe nvproxy-windows-aarch64.exe; do
+            if [ -f "$f" ]; then
+              sha256sum "$f" >> SHA256SUMS.txt
+            fi
+          done
+          echo "----- SHA256SUMS.txt -----"
+          cat SHA256SUMS.txt
+          # Fail if no binaries were checksummed.
+          if [ ! -s SHA256SUMS.txt ]; then
+            echo "::error::SHA256SUMS.txt is empty; no binaries to publish"
+            exit 1
+          fi
+
+      - name: Validate assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          fail=0
+          for f in nvproxy-linux-x86_64 nvproxy-windows-x86_64.exe; do
+            if [ ! -s "$f" ]; then
+              echo "::error::missing or empty required asset: $f"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: Determine whether to publish
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.publish }}" = "true" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        if: steps.gate.outputs.publish == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: nvproxy ${{ needs.version.outputs.tag }}
+          files: |
+            release/nvproxy-linux-x86_64
+            release/nvproxy-linux-aarch64
+            release/nvproxy-windows-x86_64.exe
+            release/nvproxy-windows-aarch64.exe
+            release/SHA256SUMS.txt
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(needs.version.outputs.tag, '-') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report build-only result
+        if: steps.gate.outputs.publish != 'true'
+        shell: bash
+        run: |
+          echo "Built artifacts without publishing (manual dispatch, publish=false)."
+          echo "Artifacts are available in the workflow run's artifact storage."

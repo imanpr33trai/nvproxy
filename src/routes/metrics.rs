@@ -1,0 +1,45 @@
+//! Metrics endpoint.
+
+use axum::Json;
+use axum::extract::State;
+use serde_json::{Value, json};
+
+use crate::state::AppState;
+
+/// `GET /metrics` — lightweight operational metrics in a documented, stable
+/// JSON format. Uses atomic counters; no heavyweight monitoring stack.
+pub async fn metrics(State(state): State<AppState>) -> Json<Value> {
+    let snap = state.metrics.snapshot();
+    Json(json!({
+        "service": "nvproxy",
+        "total_requests": snap.total_requests,
+        "successful_requests": snap.successful_requests,
+        "failed_requests": snap.failed_requests,
+        "active_requests": snap.active_requests,
+        "rejected_requests": snap.rejected_requests,
+        "upstream_errors": snap.upstream_errors,
+        "streaming_requests": snap.streaming_requests,
+        "cancelled_requests": snap.cancelled_requests,
+        "retry_count": snap.retry_count,
+        "avg_latency_ms": snap.avg_latency_ms,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::state::AppState;
+
+    #[tokio::test]
+    async fn metrics_shape() {
+        let mut cfg = Config::default();
+        cfg.auth.enabled = false;
+        let state = AppState::new(cfg).unwrap();
+        state.metrics.record_request(10, true);
+        let v = metrics(State(state)).await.0;
+        assert_eq!(v["service"], "nvproxy");
+        assert_eq!(v["total_requests"], 1);
+        assert_eq!(v["successful_requests"], 1);
+    }
+}

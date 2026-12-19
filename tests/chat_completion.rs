@@ -1,0 +1,203 @@
+//! Integration tests for the OpenAI Chat Completions endpoint.
+
+mod common;
+
+use common::{spawn_mock_provider, spawn_proxy, test_state};
+
+#[tokio::test]
+async fn normal_chat_completion_succeeds() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = test_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nvidia/mock-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "temperature": 0.7,
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "Hello from mock");
+    assert_eq!(body["usage"]["total_tokens"], 15);
+}
+
+#[tokio::test]
+async fn model_alias_is_mapped() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    // Configure an alias.
+    let mut cfg = nvproxy::config::Config::default();
+    cfg.auth.enabled = false;
+    cfg.provider.nvidia.base_url = mock.base_url.clone();
+    cfg.provider.nvidia.api_key = Some("test-nvidia-key".to_string());
+    cfg.provider.nvidia.configured = true;
+    cfg.models
+        .aliases
+        .insert("fast".to_string(), "nvidia/mock-model".to_string());
+    let state = nvproxy::state::AppState::new(cfg).unwrap();
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // The upstream must have received the resolved model id.
+    let bodies = mock.request_bodies();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], "nvidia/mock-model");
+}
+
+#[tokio::test]
+async fn extension_fields_are_preserved() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = test_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nvidia/mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "custom_extension": {"foo": "bar"},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let bodies = mock.request_bodies();
+    assert_eq!(bodies[0]["custom_extension"]["foo"], "bar");
+}
+
+#[tokio::test]
+async fn tool_calls_are_forwarded() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = test_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nvidia/mock-model",
+            "messages": [{"role": "user", "content": "what's the weather?"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}
+                }
+            }],
+            "tool_choice": "auto",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let bodies = mock.request_bodies();
+    assert!(bodies[0]["tools"].is_array());
+    assert_eq!(bodies[0]["tool_choice"], "auto");
+}
+
+#[tokio::test]
+async fn invalid_json_returns_400() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = test_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn missing_messages_returns_400() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = test_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "nvidia/mock-model"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn upstream_error_is_propagated() {
+    let mock = spawn_mock_provider(common::MockConfig {
+        error_status: Some(429),
+        error_body: Some(r#"{"error":{"message":"rate limited"}}"#.to_string()),
+        ..Default::default()
+    })
+    .await;
+    let state = test_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nvidia/mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "upstream_error");
+}
+
+#[tokio::test]
+async fn malformed_upstream_response_is_handled() {
+    let mock = spawn_mock_provider(common::MockConfig {
+        malformed: true,
+        ..Default::default()
+    })
+    .await;
+    let state = test_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nvidia/mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "upstream_error");
+}

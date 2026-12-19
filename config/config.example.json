@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "settings": {
+    "default_provider": "nvidia",
+    "default_model": "coding",
+    "auto_start": false
+  },
+  "providers": {
+    "nvidia": {
+      "name": "NVIDIA",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "api_key": "",
+      "enabled": true,
+      "default_model": "meta/llama-3.1-70b-instruct"
+    }
+  },
+  "models": {
+    "coding": {
+      "provider": "nvidia",
+      "model_id": "meta/llama-3.1-70b-instruct",
+      "description": "Coding model",
+      "enabled": true,
+      "parameters": {
+        "temperature": 0.2,
+        "top_p": 0.9
+      }
+    },
+    "fast": {
+      "provider": "nvidia",
+      "model_id": "meta/llama-3.1-8b-instruct",
+      "description": "Fast model",
+      "enabled": true,
+      "parameters": {}
+    }
+  }
+}
