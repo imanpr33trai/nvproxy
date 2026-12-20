@@ -746,8 +746,7 @@ async fn fetch_discovered_models(
     let snap = catalog.refresh().await;
     if snap.is_empty() {
         return Err(Error::BadRequest(
-            "failed to fetch the NVIDIA model list (provider unreachable or not configured)"
-                .into(),
+            "failed to fetch the NVIDIA model list (provider unreachable or not configured)".into(),
         ));
     }
     Ok(snap.models.values().cloned().collect())
@@ -888,9 +887,15 @@ async fn run_map_anthropic(args: MapAnthropic, path: &Option<PathBuf>) -> Result
                 } else {
                     let custom = prompt_line("Custom Anthropic model id: ", "")?;
                     if custom.trim().is_empty() {
-                        return Err(Error::BadRequest("custom model id must not be empty".into()));
+                        return Err(Error::BadRequest(
+                            "custom model id must not be empty".into(),
+                        ));
                     }
-                    ("custom".to_string(), custom.trim().to_string(), custom.trim().to_string())
+                    (
+                        "custom".to_string(),
+                        custom.trim().to_string(),
+                        custom.trim().to_string(),
+                    )
                 }
             }
         };
@@ -922,7 +927,13 @@ async fn run_map_anthropic(args: MapAnthropic, path: &Option<PathBuf>) -> Result
             return Ok(());
         }
 
-        upsert_anthropic_mapping(&mut json, &registry_alias, &nvidia_model, &anthropic_id, &display)?;
+        upsert_anthropic_mapping(
+            &mut json,
+            &registry_alias,
+            &nvidia_model,
+            &anthropic_id,
+            &display,
+        )?;
         let p = persist(&json, path.as_deref())?;
         println!("mapping saved -> {}", p.display());
         println!();
@@ -939,12 +950,14 @@ fn resolve_slot(slot: &str, custom_id: Option<&str>) -> Result<(String, String, 
             Ok((slot.to_string(), aid, slot_label(slot).to_string()))
         }
         "custom" => {
-            let cid = custom_id
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::BadRequest("--anthropic-model-id is required for --slot custom".to_string())
-                })?;
-            Ok(("custom".to_string(), cid.trim().to_string(), cid.trim().to_string()))
+            let cid = custom_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                Error::BadRequest("--anthropic-model-id is required for --slot custom".to_string())
+            })?;
+            Ok((
+                "custom".to_string(),
+                cid.trim().to_string(),
+                cid.trim().to_string(),
+            ))
         }
         other => Err(Error::BadRequest(format!(
             "unknown slot '{other}' (expected opus, sonnet, haiku, or custom)"
@@ -1008,14 +1021,13 @@ fn upsert_anthropic_mapping(
                 None
             }
         })
-        .ok_or_else(|| {
-            Error::BadRequest("no provider configured to map against".to_string())
-        })?;
+        .ok_or_else(|| Error::BadRequest("no provider configured to map against".to_string()))?;
 
     // Validate the anthropic id is not already used by a *different* alias.
-    let dup = json.models.iter().any(|(k, m)| {
-        k != alias && m.anthropic_model_id.as_deref() == Some(anthropic_id)
-    });
+    let dup = json
+        .models
+        .iter()
+        .any(|(k, m)| k != alias && m.anthropic_model_id.as_deref() == Some(anthropic_id));
     if dup {
         return Err(Error::BadRequest(format!(
             "anthropic_model_id '{anthropic_id}' is already used by another model"
@@ -1086,11 +1098,11 @@ fn run_claude_configure(args: ClConfigure, json_path: &Option<PathBuf>) -> Resul
                 .filter_map(|m| m.anthropic_model_id.as_deref())
                 .collect();
             if mapped.len() == 1 {
+                println!("note: one Anthropic mapping is configured ({}).", mapped[0]);
                 println!(
-                    "note: one Anthropic mapping is configured ({}).",
+                    "      Pass --override-model <claude-id> --to-alias {} to pin a slot.",
                     mapped[0]
                 );
-                println!("      Pass --override-model <claude-id> --to-alias {} to pin a slot.", mapped[0]);
             }
         }
     }
@@ -1099,7 +1111,11 @@ fn run_claude_configure(args: ClConfigure, json_path: &Option<PathBuf>) -> Resul
     let mut auth_token: Option<String> = None;
     if args.write_auth_token {
         // Prefer the configured proxy key; else generate/require one.
-        let configured = json.settings.proxy_api_key.clone().filter(|s| !s.trim().is_empty());
+        let configured = json
+            .settings
+            .proxy_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty());
         let token = match configured {
             Some(t) => t,
             None => {

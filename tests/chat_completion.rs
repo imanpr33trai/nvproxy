@@ -309,12 +309,18 @@ async fn openai_model_listing_includes_discovered_models() {
     cfg.models.discovery_ttl_secs = 60;
     cfg.models.discovery_timeout_ms = 2000;
     // A configured alias that should also appear.
-    cfg.models.aliases.insert("fast".to_string(), "nvidia/mock-model".to_string());
+    cfg.models
+        .aliases
+        .insert("fast".to_string(), "nvidia/mock-model".to_string());
     let state = nvproxy::state::AppState::new(cfg).unwrap();
     let (base, _handle) = spawn_proxy(state).await;
 
     let client = reqwest::Client::new();
-    let resp = client.get(format!("{base}/v1/models")).send().await.unwrap();
+    let resp = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.unwrap();
     let data = body["data"].as_array().unwrap();

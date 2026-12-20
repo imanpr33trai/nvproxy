@@ -125,7 +125,10 @@ fn anthropic_model_list(state: &AppState, limit: Option<usize>) -> Value {
         // "claude" or "anthropic" (case-insensitive). Exposing an id that would
         // be filtered out is pointless, so skip those here too. Configured
         // mappings are expected to satisfy this; the guard is defensive.
-        .filter(|id| id.to_ascii_lowercase().contains("claude") || id.to_ascii_lowercase().contains("anthropic"))
+        .filter(|id| {
+            id.to_ascii_lowercase().contains("claude")
+                || id.to_ascii_lowercase().contains("anthropic")
+        })
         .map(|id| {
             let display_name = config
                 .models

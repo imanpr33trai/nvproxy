@@ -64,8 +64,10 @@ impl Metrics {
     pub fn record_usage(&self, input: u64, output: u64, reasoning: u64, cached_input: u64) {
         self.input_tokens.fetch_add(input, Ordering::Relaxed);
         self.output_tokens.fetch_add(output, Ordering::Relaxed);
-        self.reasoning_tokens.fetch_add(reasoning, Ordering::Relaxed);
-        self.cached_input_tokens.fetch_add(cached_input, Ordering::Relaxed);
+        self.reasoning_tokens
+            .fetch_add(reasoning, Ordering::Relaxed);
+        self.cached_input_tokens
+            .fetch_add(cached_input, Ordering::Relaxed);
     }
 
     pub fn record_request(&self, duration_ms: u64, success: bool) {

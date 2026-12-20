@@ -125,7 +125,12 @@ impl ModelCatalog {
 
     /// Build a catalog directly (for tests), with an explicit URL and key.
     #[cfg(test)]
-    pub fn for_test(models_url: &str, api_key: Option<String>, ttl: Duration, timeout: Duration) -> Self {
+    pub fn for_test(
+        models_url: &str,
+        api_key: Option<String>,
+        ttl: Duration,
+        timeout: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(CatalogInner {
                 refresh_lock: Mutex::new(()),
@@ -217,7 +222,10 @@ impl ModelCatalog {
             .map_err(|e| format!("model list request failed: {e}"))?;
 
         if !response.status().is_success() {
-            return Err(format!("model list returned HTTP {}", response.status().as_u16()));
+            return Err(format!(
+                "model list returned HTTP {}",
+                response.status().as_u16()
+            ));
         }
 
         let parsed: ModelsResponse = response
@@ -316,13 +324,23 @@ mod tests {
         let mut models = BTreeMap::new();
         models.insert(
             "b/model".to_string(),
-            DiscoveredModel { id: "b/model".into(), owned_by: None },
+            DiscoveredModel {
+                id: "b/model".into(),
+                owned_by: None,
+            },
         );
         models.insert(
             "a/model".to_string(),
-            DiscoveredModel { id: "a/model".into(), owned_by: Some("a".into()) },
+            DiscoveredModel {
+                id: "a/model".into(),
+                owned_by: Some("a".into()),
+            },
         );
-        let snap = CatalogSnapshot { models, fetched_at: Some(1), last_refresh_failed: false };
+        let snap = CatalogSnapshot {
+            models,
+            fetched_at: Some(1),
+            last_refresh_failed: false,
+        };
         assert_eq!(snap.len(), 2);
         assert!(snap.contains("a/model"));
         assert!(!snap.contains("missing"));
@@ -360,9 +378,16 @@ mod tests {
             let mut models = BTreeMap::new();
             models.insert(
                 "good/model".to_string(),
-                DiscoveredModel { id: "good/model".into(), owned_by: None },
+                DiscoveredModel {
+                    id: "good/model".into(),
+                    owned_by: None,
+                },
             );
-            *guard = CatalogSnapshot { models, fetched_at: Some(0), last_refresh_failed: false };
+            *guard = CatalogSnapshot {
+                models,
+                fetched_at: Some(0),
+                last_refresh_failed: false,
+            };
         }
         let snap = cat.refresh().await;
         // The good data is retained (fetched_at preserved from seed) and marked failed.
@@ -372,7 +397,9 @@ mod tests {
 
     /// Spawn a tiny mock NVIDIA models server. Returns the base URL and a
     /// counter of how many times /models was hit.
-    async fn spawn_models_server(body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    async fn spawn_models_server(
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use axum::routing::get;
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_clone = hits.clone();
@@ -455,7 +482,10 @@ mod tests {
         let s2 = cat.get().await;
         assert!(s2.contains("m1"));
         let hits_after_second = hits.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(hits_after_first, hits_after_second, "cached get must not refetch");
+        assert_eq!(
+            hits_after_first, hits_after_second,
+            "cached get must not refetch"
+        );
     }
 
     #[tokio::test]
@@ -479,7 +509,10 @@ mod tests {
         }
         // The exact count depends on scheduling, but it must be far fewer than 10.
         let total = hits.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(total <= 3, "expected single-flight collapse, got {total} fetches");
+        assert!(
+            total <= 3,
+            "expected single-flight collapse, got {total} fetches"
+        );
     }
 
     #[tokio::test]

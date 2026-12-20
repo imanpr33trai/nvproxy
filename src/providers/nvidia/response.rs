@@ -75,8 +75,14 @@ pub fn extract_usage(value: &Value) -> Option<TokenUsage> {
     if !usage.is_object() {
         return None;
     }
-    let input = usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    let output = usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let input = usage
+        .get("prompt_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = usage
+        .get("completion_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let cached_input = usage
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))

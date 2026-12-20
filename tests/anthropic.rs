@@ -510,12 +510,14 @@ async fn anthropic_discovery_filters_non_claude_ids() {
     cfg.provider.nvidia.configured = true;
     cfg.models.default_model = Some("nvidia/mock-model".to_string());
     // A valid Claude-discoverable id and a non-conforming id.
-    cfg.models
-        .anthropic_aliases
-        .insert("nvproxy-anthropic-good".to_string(), "nvidia/mock-model".to_string());
-    cfg.models
-        .anthropic_aliases
-        .insert("plain-nvidia-id".to_string(), "nvidia/mock-model".to_string());
+    cfg.models.anthropic_aliases.insert(
+        "nvproxy-anthropic-good".to_string(),
+        "nvidia/mock-model".to_string(),
+    );
+    cfg.models.anthropic_aliases.insert(
+        "plain-nvidia-id".to_string(),
+        "nvidia/mock-model".to_string(),
+    );
     let state = AppState::new(cfg).unwrap();
     let (base, _handle) = spawn_proxy(state).await;
 
@@ -946,7 +948,9 @@ async fn count_tokens_scales_with_content() {
         .json(&serde_json::json!({
             "model": "m", "messages": [{"role": "user", "content": "hi"}]
         }))
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     let small_body: serde_json::Value = small.json().await.unwrap();
 
     let large = client
@@ -954,7 +958,9 @@ async fn count_tokens_scales_with_content() {
         .json(&serde_json::json!({
             "model": "m", "messages": [{"role": "user", "content": "hi ".repeat(500)}]
         }))
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     let large_body: serde_json::Value = large.json().await.unwrap();
 
     assert!(
@@ -982,7 +988,9 @@ async fn count_tokens_flags_image_content() {
 
     assert_eq!(resp.status(), 200);
     assert_eq!(
-        resp.headers().get("x-nvproxy-token-count-approximate").unwrap(),
+        resp.headers()
+            .get("x-nvproxy-token-count-approximate")
+            .unwrap(),
         "true"
     );
 }
@@ -998,7 +1006,9 @@ async fn count_tokens_rejects_invalid_json() {
         .post(format!("{base}/v1/messages/count_tokens"))
         .header("content-type", "application/json")
         .body("{ not valid json")
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
 
     assert_eq!(resp.status(), 400);
     let body: serde_json::Value = resp.json().await.unwrap();
@@ -1016,7 +1026,9 @@ async fn count_tokens_requires_auth() {
     let resp = client
         .post(format!("{base}/v1/messages/count_tokens"))
         .json(&serde_json::json!({"model": "m", "messages": []}))
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 401);
 
     // With the proxy key.
@@ -1024,6 +1036,8 @@ async fn count_tokens_requires_auth() {
         .post(format!("{base}/v1/messages/count_tokens"))
         .header("x-api-key", "test-proxy-key")
         .json(&serde_json::json!({"model": "m", "messages": []}))
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
 }

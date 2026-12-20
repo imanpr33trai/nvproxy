@@ -77,7 +77,11 @@ pub async fn chat_completions(
             || state.config.models.default_model.as_deref() == Some(requested.as_str());
         let allowed = if is_configured || requested.is_empty() {
             Vec::new()
-        } else if state.catalog.is_known_model(&state.config, &requested).await {
+        } else if state
+            .catalog
+            .is_known_model(&state.config, &requested)
+            .await
+        {
             vec![requested]
         } else {
             return error_response(Error::UnknownModel(requested));
@@ -110,9 +114,27 @@ pub async fn chat_completions(
     };
 
     if normalized.stream {
-        handle_stream(client, normalized, guard, request_id, permit, &headers, state.metrics.clone()).await
+        handle_stream(
+            client,
+            normalized,
+            guard,
+            request_id,
+            permit,
+            &headers,
+            state.metrics.clone(),
+        )
+        .await
     } else {
-        handle_non_stream(client, normalized, guard, request_id, permit, &headers, state.metrics.clone()).await
+        handle_non_stream(
+            client,
+            normalized,
+            guard,
+            request_id,
+            permit,
+            &headers,
+            state.metrics.clone(),
+        )
+        .await
     }
 }
 
@@ -143,7 +165,12 @@ async fn handle_non_stream(
         Ok((value, upstream_headers)) => {
             // Record actual token usage from the upstream usage field (if any).
             if let Some(usage) = crate::providers::nvidia::response::extract_usage(&value) {
-                client_metrics.record_usage(usage.input, usage.output, usage.reasoning, usage.cached_input);
+                client_metrics.record_usage(
+                    usage.input,
+                    usage.output,
+                    usage.reasoning,
+                    usage.cached_input,
+                );
             }
             // Record success and return the upstream response with sanitized headers.
             let mut response = (StatusCode::OK, Json(value)).into_response();

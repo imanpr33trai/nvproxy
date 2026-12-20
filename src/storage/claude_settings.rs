@@ -99,9 +99,8 @@ pub fn apply_gateway_settings(
 
     // Read + parse the existing file strictly (or start empty).
     let mut root: Map<String, Value> = if file.exists() {
-        let text = fs::read_to_string(&file).map_err(|e| {
-            Error::BadRequest(format!("failed to read {}: {e}", file.display()))
-        })?;
+        let text = fs::read_to_string(&file)
+            .map_err(|e| Error::BadRequest(format!("failed to read {}: {e}", file.display())))?;
         match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => map,
             Ok(_) => {
@@ -135,7 +134,12 @@ pub fn apply_gateway_settings(
         .as_object_mut()
         .ok_or_else(|| Error::BadRequest("`env` in settings is not an object".to_string()))?;
 
-    set_env(env_map, "ANTHROPIC_BASE_URL", base_url, &mut update.env_changes);
+    set_env(
+        env_map,
+        "ANTHROPIC_BASE_URL",
+        base_url,
+        &mut update.env_changes,
+    );
     set_env(
         env_map,
         "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
@@ -176,8 +180,7 @@ pub fn apply_gateway_settings(
 
     // Serialize, validate, and write atomically.
     let new_value = Value::Object(root);
-    let json = serde_json::to_string_pretty(&new_value)
-        .map_err(|_| Error::Internal)?;
+    let json = serde_json::to_string_pretty(&new_value).map_err(|_| Error::Internal)?;
     // Validate the final document parses before replacing the original.
     serde_json::from_str::<Value>(&json)
         .map_err(|e| Error::BadRequest(format!("internal: merged JSON invalid: {e}")))?;
@@ -257,9 +260,8 @@ fn write_settings_atomic(target: &Path, bytes: &[u8]) -> Result<(), Error> {
 
         set_owner_only(&tmp)?;
 
-        fs::rename(&tmp, target).map_err(|e| {
-            Error::BadRequest(format!("failed to replace settings file: {e}"))
-        })?;
+        fs::rename(&tmp, target)
+            .map_err(|e| Error::BadRequest(format!("failed to replace settings file: {e}")))?;
         Ok(())
     })();
 
@@ -311,7 +313,10 @@ mod tests {
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:3000");
         assert_eq!(v["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"], "1");
-        assert_eq!(v["modelOverrides"]["claude-sonnet-5-5"], "nvproxy-claude-sonnet");
+        assert_eq!(
+            v["modelOverrides"]["claude-sonnet-5-5"],
+            "nvproxy-claude-sonnet"
+        );
         assert!(v["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
         fs::remove_dir_all(&dir).ok();
     }
@@ -347,7 +352,10 @@ mod tests {
         assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:3000");
         // Existing model override preserved; new one added.
         assert_eq!(v["modelOverrides"]["claude-opus-4"], "some-other-alias");
-        assert_eq!(v["modelOverrides"]["claude-sonnet-5-5"], "nvproxy-claude-sonnet");
+        assert_eq!(
+            v["modelOverrides"]["claude-sonnet-5-5"],
+            "nvproxy-claude-sonnet"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -356,17 +364,15 @@ mod tests {
         let dir = temp_dir("malformed");
         let path = dir.join("settings.json");
         fs::write(&path, "{ this is not valid json ").unwrap();
-        let err = apply_gateway_settings(
-            "http://127.0.0.1:3000",
-            &[],
-            None,
-            Some(&path),
-        )
-        .unwrap_err();
+        let err =
+            apply_gateway_settings("http://127.0.0.1:3000", &[], None, Some(&path)).unwrap_err();
         let msg = err.client_message();
         assert!(msg.contains("malformed JSON") || msg.contains("refusing"));
         // The original file is untouched.
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{ this is not valid json ");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{ this is not valid json "
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -375,13 +381,8 @@ mod tests {
         let dir = temp_dir("backup");
         let path = dir.join("settings.json");
         fs::write(&path, json!({"theme":"dark"}).to_string()).unwrap();
-        let (update, _) = apply_gateway_settings(
-            "http://127.0.0.1:3000",
-            &[],
-            None,
-            Some(&path),
-        )
-        .unwrap();
+        let (update, _) =
+            apply_gateway_settings("http://127.0.0.1:3000", &[], None, Some(&path)).unwrap();
         assert!(update.will_backup);
         // A backup file exists next to the settings.
         let backups: Vec<_> = fs::read_dir(&dir)
@@ -422,8 +423,8 @@ mod tests {
         // Pure resolution: CLAUDE_CONFIG_DIR wins over home.
         let dir = Path::new("/tmp/some-claude-config");
         let home = Path::new("/home/user");
-        let resolved = resolve_settings_path(None, Some("/tmp/some-claude-config"), Some(home))
-            .unwrap();
+        let resolved =
+            resolve_settings_path(None, Some("/tmp/some-claude-config"), Some(home)).unwrap();
         assert_eq!(resolved, dir.join("settings.json"));
 
         // Empty CLAUDE_CONFIG_DIR falls back to home.
