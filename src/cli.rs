@@ -56,6 +56,43 @@ pub enum Command {
     Provider(ProviderArgs),
     /// Manage models.
     Model(ModelArgs),
+    /// Configure Claude Code to use nvproxy as its gateway.
+    Claude(ClaudeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ClaudeArgs {
+    #[command(subcommand)]
+    pub command: ClaudeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClaudeCommand {
+    /// Point Claude Code at the local nvproxy gateway (settings.json).
+    Configure(ClConfigure),
+}
+
+#[derive(Debug, Args)]
+pub struct ClConfigure {
+    /// The gateway base URL (server root, no /v1).
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// The Claude model id to override (e.g. claude-sonnet-5-5).
+    #[arg(long)]
+    pub override_model: Option<String>,
+    /// The nvproxy Anthropic alias to map it to (e.g. nvproxy-claude-sonnet).
+    #[arg(long)]
+    pub to_alias: Option<String>,
+    /// Write the local proxy API key into settings (ANTHROPIC_AUTH_TOKEN).
+    /// Requires explicit confirmation; the key is stored in plaintext.
+    #[arg(long)]
+    pub write_auth_token: bool,
+    /// Explicit settings.json path (default: resolved Claude config dir).
+    #[arg(long)]
+    pub settings_path: Option<PathBuf>,
+    /// Do not write; preview the changes only.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -277,6 +314,13 @@ pub async fn run_with_command(command: Command, cli: &Cli) -> i32 {
             }
         },
         Command::Model(a) => match run_model(a, &cli.json_config).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        Command::Claude(a) => match run_claude(a, &cli.json_config) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -991,6 +1035,169 @@ fn upsert_anthropic_mapping(
 
     json.validate()?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// claude configure
+// ---------------------------------------------------------------------------
+
+/// `nvproxy claude configure` — point Claude Code at the local nvproxy gateway.
+fn run_claude(args: ClaudeArgs, json_path: &Option<PathBuf>) -> Result<(), Error> {
+    match args.command {
+        ClaudeCommand::Configure(a) => run_claude_configure(a, json_path),
+    }
+}
+
+fn run_claude_configure(args: ClConfigure, json_path: &Option<PathBuf>) -> Result<(), Error> {
+    let json = load_or_empty(json_path.as_deref())?;
+
+    // Determine the base URL: explicit flag, else derive from the server config
+    // (host/port) so the default matches where nvproxy actually listens.
+    let base_url = match &args.base_url {
+        Some(u) if !u.trim().is_empty() => normalize_base_url(u.trim())?,
+        _ => {
+            let cfg = crate::config::load_unvalidated(None)?;
+            let host = if cfg.is_loopback() {
+                "127.0.0.1".to_string()
+            } else {
+                cfg.server.host.clone()
+            };
+            format!("http://{host}:{}", cfg.server.port)
+        }
+    };
+
+    // Determine the model override mapping.
+    let mut overrides: Vec<(String, String)> = Vec::new();
+    match (&args.override_model, &args.to_alias) {
+        (Some(m), Some(alias)) if !m.trim().is_empty() && !alias.trim().is_empty() => {
+            overrides.push((m.trim().to_string(), alias.trim().to_string()));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(Error::BadRequest(
+                "--override-model and --to-alias must be used together".to_string(),
+            ));
+        }
+        _ => {
+            // No explicit override: if exactly one Anthropic mapping exists, offer
+            // it; otherwise skip the override (discovery still lists models).
+            let mapped: Vec<_> = json
+                .models
+                .values()
+                .filter_map(|m| m.anthropic_model_id.as_deref())
+                .collect();
+            if mapped.len() == 1 {
+                println!(
+                    "note: one Anthropic mapping is configured ({}).",
+                    mapped[0]
+                );
+                println!("      Pass --override-model <claude-id> --to-alias {} to pin a slot.", mapped[0]);
+            }
+        }
+    }
+
+    // Resolve the auth token to write (only if explicitly requested).
+    let mut auth_token: Option<String> = None;
+    if args.write_auth_token {
+        // Prefer the configured proxy key; else generate/require one.
+        let configured = json.settings.proxy_api_key.clone().filter(|s| !s.trim().is_empty());
+        let token = match configured {
+            Some(t) => t,
+            None => {
+                return Err(Error::BadRequest(
+                    "no proxy API key is configured; set one with 'nvproxy config set-proxy-key' \
+                     before writing it to settings"
+                        .to_string(),
+                ));
+            }
+        };
+        // Explicit confirmation: the settings file will contain a plaintext secret.
+        println!();
+        println!("WARNING: this will write the local proxy API key into the Claude settings file");
+        println!("         in plaintext. The file will contain a local credential.");
+        let confirm = prompt_line("Write the auth token to settings? [y/N] ", "n")?;
+        if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+            println!("auth token not written; continuing without it.");
+        } else {
+            auth_token = Some(token);
+        }
+    }
+
+    // Show the exact changes and confirm before writing.
+    println!();
+    println!("Claude Code gateway configuration:");
+    println!("  base URL:  {base_url}");
+    if !overrides.is_empty() {
+        println!("  model overrides:");
+        for (claude_id, alias) in &overrides {
+            println!("    {claude_id} -> {alias}");
+        }
+    }
+    println!("  gateway model discovery: enabled");
+    println!(
+        "  auth token: {}",
+        if auth_token.is_some() {
+            "will be written (redacted here)"
+        } else {
+            "not written"
+        }
+    );
+
+    if args.dry_run {
+        println!();
+        println!("dry-run: no changes written.");
+        return Ok(());
+    }
+
+    let confirm = prompt_line("Apply these changes? [y/N] ", "n")?;
+    if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+        println!("aborted; no changes written.");
+        return Ok(());
+    }
+
+    let (update, path) = crate::storage::claude_settings::apply_gateway_settings(
+        &base_url,
+        &overrides,
+        auth_token.as_deref(),
+        args.settings_path.as_deref(),
+    )?;
+
+    println!();
+    println!("settings written to {}", path.display());
+    if update.will_backup {
+        println!("(a timestamped backup was created next to it)");
+    }
+    if !update.env_changes.is_empty() {
+        println!("env changes:");
+        for (k, v) in &update.env_changes {
+            println!("  {k} = {v}");
+        }
+    }
+    if !update.model_overrides.is_empty() {
+        println!("model overrides:");
+        for (k, v) in &update.model_overrides {
+            println!("  {k} -> {v}");
+        }
+    }
+
+    println!();
+    println!("Verify with Claude Code:");
+    println!("  claude --debug");
+    println!("  then inside Claude Code: /status and /model");
+    println!("The base URL should point at nvproxy and your NVIDIA-backed alias should appear.");
+    Ok(())
+}
+
+/// Normalize a base URL: strip a trailing `/v1` or `/` so it is the server root.
+fn normalize_base_url(url: &str) -> Result<String, Error> {
+    let mut u = url.trim_end_matches('/').to_string();
+    if u.ends_with("/v1") {
+        u.truncate(u.len() - 3);
+    }
+    u = u.trim_end_matches('/').to_string();
+    if u.is_empty() {
+        return Err(Error::BadRequest("base URL must not be empty".to_string()));
+    }
+    Ok(u)
 }
 
 // ---------------------------------------------------------------------------
