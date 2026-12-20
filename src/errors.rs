@@ -220,6 +220,38 @@ impl Error {
             }
         })
     }
+
+    /// The Google Gemini API error status string for this error, mapped from
+    /// the HTTP status per the Gemini API error contract (`google.rpc.Code`
+    /// names). Gemini clients read `error.status` and `error.message`.
+    pub fn gemini_error_status(&self) -> &'static str {
+        match self.status().as_u16() {
+            400 => "INVALID_ARGUMENT",
+            401 | 403 => "PERMISSION_DENIED",
+            404 => "NOT_FOUND",
+            413 => "INVALID_ARGUMENT",
+            429 => "RESOURCE_EXHAUSTED",
+            501 => "UNIMPLEMENTED",
+            503 => "UNAVAILABLE",
+            504 => "DEADLINE_EXCEEDED",
+            // 500 and anything else map to INTERNAL.
+            _ => "INTERNAL",
+        }
+    }
+
+    /// Render this error as a Google Gemini-compatible JSON error response.
+    ///
+    /// Shape: `{ "error": { "code", "message", "status" } }`. Never reveals
+    /// NVIDIA API keys, stack traces, or internal details.
+    pub fn to_gemini_error(&self) -> Value {
+        json!({
+            "error": {
+                "code": self.status().as_u16(),
+                "message": self.client_message(),
+                "status": self.gemini_error_status(),
+            }
+        })
+    }
 }
 
 /// Trim and sanitize an upstream error body so we never leak internal details.

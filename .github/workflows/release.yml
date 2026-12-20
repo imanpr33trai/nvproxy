@@ -382,6 +382,19 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Resolve curated release notes (if present)
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
+          notes="docs/release-notes-v${version}.md"
+          if [ -f "$notes" ]; then
+            echo "body_path=$notes" >> "$GITHUB_OUTPUT"
+          else
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         if: steps.gate.outputs.publish == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
@@ -398,7 +411,10 @@ jobs:
             release/nvproxy-linux-aarch64
             release/nvproxy-windows-aarch64.exe
             release/SHA256SUMS.txt
-          generate_release_notes: true
+          # Prefer a curated notes file (docs/release-notes-vX.Y.Z.md) when it
+          # exists; otherwise fall back to GitHub's auto-generated notes.
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
           draft: false
           prerelease: ${{ contains(needs.version.outputs.tag, '-') }}
           fail_on_unmatched_files: false

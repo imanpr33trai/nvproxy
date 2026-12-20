@@ -108,6 +108,11 @@ The `anthropic_model_id`, `anthropic_display_name`, and `anthropic` fields are
 backward-compatible optional additions; existing configurations without them
 continue to work unchanged.
 
+These mappings are easiest to create with `nvproxy model map-anthropic`, which
+maps a discovered NVIDIA model to a Claude slot and writes these fields. See
+[MODEL_DISCOVERY_AND_TOKENS.md](MODEL_DISCOVERY_AND_TOKENS.md) for dynamic
+NVIDIA model discovery and the mapping workflow.
+
 Unknown fields are ignored on read (forward-compatible).
 
 ## Precedence

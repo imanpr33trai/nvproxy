@@ -23,6 +23,23 @@ pub struct Metrics {
     pub total_latency_ms: AtomicU64,
     /// Count of completed requests contributing to latency (for average).
     pub latency_samples: AtomicU64,
+    /// Total input (prompt) tokens reported by upstream usage.
+    pub input_tokens: AtomicU64,
+    /// Total output (completion) tokens reported by upstream usage.
+    pub output_tokens: AtomicU64,
+    /// Total reasoning tokens reported by upstream usage (a breakdown of
+    /// output, not additional output).
+    pub reasoning_tokens: AtomicU64,
+    /// Total cached input tokens reported by upstream usage.
+    pub cached_input_tokens: AtomicU64,
+    /// Total Gemini-protocol requests.
+    pub gemini_requests: AtomicU64,
+    /// Total Gemini-protocol streaming requests.
+    pub gemini_streaming_requests: AtomicU64,
+    /// Total Gemini-protocol requests that failed.
+    pub gemini_failed_requests: AtomicU64,
+    /// Total Gemini-protocol tool-call requests (response contained tool calls).
+    pub gemini_tool_call_requests: AtomicU64,
 }
 
 impl Metrics {
@@ -41,7 +58,28 @@ impl Metrics {
                 let samples = self.latency_samples.load(Ordering::Relaxed);
                 self.total_latency_ms.load(Ordering::Relaxed) / samples.max(1)
             },
+            input_tokens: self.input_tokens.load(Ordering::Relaxed),
+            output_tokens: self.output_tokens.load(Ordering::Relaxed),
+            reasoning_tokens: self.reasoning_tokens.load(Ordering::Relaxed),
+            cached_input_tokens: self.cached_input_tokens.load(Ordering::Relaxed),
+            gemini_requests: self.gemini_requests.load(Ordering::Relaxed),
+            gemini_streaming_requests: self.gemini_streaming_requests.load(Ordering::Relaxed),
+            gemini_failed_requests: self.gemini_failed_requests.load(Ordering::Relaxed),
+            gemini_tool_call_requests: self.gemini_tool_call_requests.load(Ordering::Relaxed),
         }
+    }
+
+    /// Record actual token usage from an upstream response's usage field.
+    ///
+    /// `reasoning` is stored as a breakdown of output (NVIDIA may already
+    /// include it in `completion_tokens`), so it is never added to output.
+    pub fn record_usage(&self, input: u64, output: u64, reasoning: u64, cached_input: u64) {
+        self.input_tokens.fetch_add(input, Ordering::Relaxed);
+        self.output_tokens.fetch_add(output, Ordering::Relaxed);
+        self.reasoning_tokens
+            .fetch_add(reasoning, Ordering::Relaxed);
+        self.cached_input_tokens
+            .fetch_add(cached_input, Ordering::Relaxed);
     }
 
     pub fn record_request(&self, duration_ms: u64, success: bool) {
@@ -70,6 +108,14 @@ pub struct MetricsSnapshot {
     pub cancelled_requests: u64,
     pub retry_count: u64,
     pub avg_latency_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub gemini_requests: u64,
+    pub gemini_streaming_requests: u64,
+    pub gemini_failed_requests: u64,
+    pub gemini_tool_call_requests: u64,
 }
 
 /// Shared state available to all request handlers.
@@ -79,6 +125,9 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub semaphore: Arc<Semaphore>,
     pub metrics: Arc<Metrics>,
+    /// Dynamic NVIDIA model catalogue (cached, TTL-refreshed). Always present;
+    /// performs no I/O unless discovery is enabled and a listing is requested.
+    pub catalog: crate::providers::nvidia::catalog::ModelCatalog,
 }
 
 impl AppState {
@@ -86,11 +135,13 @@ impl AppState {
     pub fn new(config: Config) -> Result<Self, crate::errors::Error> {
         let client = build_http_client(&config)?;
         let semaphore = Arc::new(Semaphore::new(config.server.max_concurrent_requests));
+        let catalog = crate::providers::nvidia::catalog::ModelCatalog::from_config(&config);
         Ok(Self {
             config: Arc::new(config),
             http_client: client,
             semaphore,
             metrics: Arc::new(Metrics::default()),
+            catalog,
         })
     }
 

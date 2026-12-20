@@ -33,7 +33,7 @@ async fn main() {
             print_config: false,
             command: None,
         };
-        let code = cli::run_with_command(cmd, &cli);
+        let code = cli::run_with_command(cmd, &cli).await;
         std::process::exit(code);
     }
 

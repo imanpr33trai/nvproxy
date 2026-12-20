@@ -53,6 +53,11 @@ Custom Agents ──┤
 
 - **OpenAI Chat Completions** proxy (`POST /v1/chat/completions`), streaming and
   non-streaming.
+- **Anthropic Messages API** (`POST /v1/messages`) for Claude Code, including
+  reasoning→thinking translation and tool calling.
+- **Google Gemini GenerateContent API** (`/v1beta/models/...`) for Gemini
+  clients and the Antigravity CLI (`agy`), including streaming and function
+  calling.
 - **Streaming-first**: chunks are forwarded as they arrive via Reqwest's byte
   stream + Axum's streaming body. No full-response buffering.
 - **Model alias mapping** with an optional default model and strict mode.
@@ -217,6 +222,28 @@ claude
 
 Select a configured Anthropic-facing model with `/model` inside Claude Code.
 
+**Dynamic model discovery.** nvproxy fetches the live NVIDIA model list and
+serves it through `GET /v1/models`. Map a discovered NVIDIA model to a Claude
+model slot (Opus/Sonnet/Haiku/custom) and point Claude Code at it:
+
+```bash
+# Refresh the catalogue and see what NVIDIA offers:
+nvproxy model sync
+
+# Interactively map a discovered model to a Claude slot:
+nvproxy model map-anthropic
+
+# Write the gateway config (base URL, discovery, model override) into
+# Claude Code's settings.json (backs up the existing file first):
+nvproxy claude configure --base-url http://127.0.0.1:3000 \
+  --override-model claude-sonnet-5-5 --to-alias nvproxy-claude-sonnet
+```
+
+Claude Code only retains discovered model ids containing `claude` or
+`anthropic`; nvproxy's Anthropic listing enforces this so your mappings always
+pass its filter. NVIDIA models are never mislabeled as genuine Claude models —
+the display name identifies them as NVIDIA-backed.
+
 **Reasoning models are supported.** NVIDIA reasoning models (which return
 `reasoning_content`) have their reasoning translated into Anthropic `thinking`
 blocks, so Claude Code sees the model's thinking before its answer. Control this
@@ -225,12 +252,46 @@ or `omit_with_warning`) and per-model overrides in the JSON registry.
 
 See [docs/ANTHROPIC_COMPATIBILITY_V2.md](docs/ANTHROPIC_COMPATIBILITY_V2.md) for
 the reasoning/thinking translation, streaming state machine, and full feature
-set, and [docs/ANTHROPIC_COMPATIBILITY.md](docs/ANTHROPIC_COMPATIBILITY.md) for
+set, [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for the full command set,
+and [docs/ANTHROPIC_COMPATIBILITY.md](docs/ANTHROPIC_COMPATIBILITY.md) for
 the baseline Messages API behavior.
 
 The exact variable names depend on the agent; the key idea is that the agent's
 base URL points at `nvproxy` and its API key is the **proxy** key (not the
 NVIDIA key).
+
+### Gemini clients & Antigravity CLI (Gemini GenerateContent API)
+
+Gemini clients speak the native Gemini protocol. Point them at the server root
+and authenticate with the **proxy** key:
+
+```bash
+export GEMINI_API_KEY="<your-nvproxy-proxy-key>"      # the proxy key, not the NVIDIA key
+export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:3000"  # server root, no /v1beta
+```
+
+For the Antigravity CLI (`agy`), also set `"modelProvider": "gemini"` in
+`~/.gemini/antigravity-cli/settings.json`:
+
+```bash
+nvproxy antigravity configure
+```
+
+This writes the settings file safely (backup + atomic write) and prints the
+environment variables to export. Note: the Antigravity **desktop** app does not
+support a custom Gemini endpoint — only the CLI does.
+
+Generic Gemini API clients can call:
+
+```bash
+curl -sS "http://127.0.0.1:3000/v1beta/models/<model>:generateContent" \
+  -H "x-goog-api-key: $GEMINI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"What is 17*23?"}]}]}'
+```
+
+See [`docs/GEMINI_COMPATIBILITY.md`](docs/GEMINI_COMPATIBILITY.md) and
+[`docs/ANTIGRAVITY_SETUP.md`](docs/ANTIGRAVITY_SETUP.md) for details.
 
 ## API endpoints
 
@@ -241,13 +302,19 @@ NVIDIA key).
 | GET | `/v1/models` | Model listing (OpenAI or Anthropic format) |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat proxy |
 | POST | `/v1/messages` | Anthropic Messages API (Claude Code) |
-| POST | `/v1/messages/count_tokens` | Anthropic token counting (unavailable) |
+| POST | `/v1/messages/count_tokens` | Anthropic token counting (labeled estimate) |
+| GET | `/v1beta/models` | Gemini model listing |
+| GET | `/v1beta/models/{model}` | Gemini get-model |
+| POST | `/v1beta/models/{model}:generateContent` | Gemini generation |
+| POST | `/v1beta/models/{model}:streamGenerateContent` | Gemini streaming |
+| POST | `/v1beta/models/{model}:countTokens` | Gemini token counting (labeled estimate) |
 | GET/HEAD | `/api/hello` | Claude Code connection warming |
 | GET | `/metrics` | Lightweight operational metrics |
 
-See [`docs/API_COMPATIBILITY.md`](docs/API_COMPATIBILITY.md) and
-[`docs/ANTHROPIC_COMPATIBILITY.md`](docs/ANTHROPIC_COMPATIBILITY.md) for
-supported fields and limitations.
+See [`docs/API_COMPATIBILITY.md`](docs/API_COMPATIBILITY.md),
+[`docs/ANTHROPIC_COMPATIBILITY.md`](docs/ANTHROPIC_COMPATIBILITY.md), and
+[`docs/GEMINI_COMPATIBILITY.md`](docs/GEMINI_COMPATIBILITY.md) for supported
+fields and limitations.
 
 ## Security considerations
 
@@ -320,6 +387,9 @@ See [docs/RELEASES.md](docs/RELEASES.md) and
 - [CLI Reference](docs/CLI_REFERENCE.md) — all management commands.
 - [API Compatibility](docs/API_COMPATIBILITY.md) — supported protocols and fields.
 - [Anthropic / Claude Code Compatibility](docs/ANTHROPIC_COMPATIBILITY.md) — Messages API, streaming, tool use.
+- [Gemini Compatibility](docs/GEMINI_COMPATIBILITY.md) — GenerateContent API, streaming, tool use.
+- [Antigravity CLI Setup](docs/ANTIGRAVITY_SETUP.md) — connecting `agy` to nvproxy.
+- [Model Discovery & Tokens](docs/MODEL_DISCOVERY_AND_TOKENS.md) — dynamic NVIDIA discovery, Claude mapping, token counting.
 - [Security](docs/SECURITY.md) — authentication and credential isolation.
 - [Benchmarks](docs/BENCHMARKS.md) — measured memory and throughput.
 - [Releases](docs/RELEASES.md) — versioning and release process.

@@ -113,6 +113,15 @@ pub fn from_toml(text: &str) -> Result<Config, Error> {
         #[serde(default)]
         aliases: std::collections::BTreeMap<String, String>,
         strict: Option<bool>,
+        #[serde(default)]
+        discovery: Option<RawDiscovery>,
+    }
+
+    #[derive(serde::Deserialize, Default)]
+    struct RawDiscovery {
+        enabled: Option<bool>,
+        ttl_secs: Option<u64>,
+        timeout_ms: Option<u64>,
     }
 
     #[derive(serde::Deserialize, Default)]
@@ -218,6 +227,17 @@ pub fn from_toml(text: &str) -> Result<Config, Error> {
         if let Some(v) = m.strict {
             cfg.models.strict = v;
         }
+        if let Some(d) = m.discovery {
+            if let Some(v) = d.enabled {
+                cfg.models.discovery_enabled = v;
+            }
+            if let Some(v) = d.ttl_secs {
+                cfg.models.discovery_ttl_secs = v;
+            }
+            if let Some(v) = d.timeout_ms {
+                cfg.models.discovery_timeout_ms = v;
+            }
+        }
     }
 
     if let Some(l) = raw.logging {
@@ -284,6 +304,16 @@ fn apply_env_overrides(cfg: &mut Config) {
     }
     if let Ok(v) = env::var("NVPROXY_LOG_LEVEL") {
         cfg.logging.level = v;
+    }
+    if let Ok(v) = env::var("NVPROXY_MODEL_DISCOVERY_ENABLED") {
+        if let Some(b) = parse_bool(&v) {
+            cfg.models.discovery_enabled = b;
+        }
+    }
+    if let Ok(v) = env::var("NVPROXY_MODEL_DISCOVERY_TTL_SECS") {
+        if let Ok(n) = v.parse() {
+            cfg.models.discovery_ttl_secs = n;
+        }
     }
 }
 

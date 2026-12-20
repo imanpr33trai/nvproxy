@@ -56,6 +56,77 @@ pub enum Command {
     Provider(ProviderArgs),
     /// Manage models.
     Model(ModelArgs),
+    /// Configure Claude Code to use nvproxy as its gateway.
+    Claude(ClaudeArgs),
+    /// Configure Antigravity CLI (agy) to use nvproxy as its Gemini gateway.
+    Antigravity(AntigravityArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AntigravityArgs {
+    #[command(subcommand)]
+    pub command: AntigravityCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AntigravityCommand {
+    /// Point Antigravity CLI at the local nvproxy Gemini gateway (settings.json).
+    Configure(AgyConfigure),
+}
+
+#[derive(Debug, Args)]
+pub struct AgyConfigure {
+    /// The gateway base URL (server root, no /v1beta).
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// Explicit settings.json path (default: ~/.gemini/antigravity-cli/settings.json).
+    #[arg(long)]
+    pub settings_path: Option<PathBuf>,
+    /// Do not write; preview the changes only.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Register an NVIDIA model id as an Antigravity custom model (repeatable).
+    ///
+    /// When omitted, the configured/discovered models are offered. Each value
+    /// is the upstream NVIDIA model id nvproxy resolves (e.g.
+    /// `qwen/qwen4-35b-a3b`); Antigravity selects it by a generated key.
+    #[arg(long = "model", value_name = "MODEL_ID")]
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ClaudeArgs {
+    #[command(subcommand)]
+    pub command: ClaudeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClaudeCommand {
+    /// Point Claude Code at the local nvproxy gateway (settings.json).
+    Configure(ClConfigure),
+}
+
+#[derive(Debug, Args)]
+pub struct ClConfigure {
+    /// The gateway base URL (server root, no /v1).
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// The Claude model id to override (e.g. claude-sonnet-5-5).
+    #[arg(long)]
+    pub override_model: Option<String>,
+    /// The nvproxy Anthropic alias to map it to (e.g. nvproxy-claude-sonnet).
+    #[arg(long)]
+    pub to_alias: Option<String>,
+    /// Write the local proxy API key into settings (ANTHROPIC_AUTH_TOKEN).
+    /// Requires explicit confirmation; the key is stored in plaintext.
+    #[arg(long)]
+    pub write_auth_token: bool,
+    /// Explicit settings.json path (default: resolved Claude config dir).
+    #[arg(long)]
+    pub settings_path: Option<PathBuf>,
+    /// Do not write; preview the changes only.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -163,6 +234,29 @@ pub enum ModelCommand {
     Enable(NameArg),
     /// Disable a model.
     Disable(NameArg),
+    /// Refresh the discovered NVIDIA model catalogue and report changes.
+    Sync,
+    /// Interactively map a discovered NVIDIA model to an Anthropic model slot.
+    MapAnthropic(MapAnthropic),
+}
+
+#[derive(Debug, Args)]
+pub struct MapAnthropic {
+    /// Skip the interactive prompts (requires --nvidia-model and --slot).
+    #[arg(long)]
+    pub non_interactive: bool,
+    /// The upstream NVIDIA model id to map (skips the selection prompt).
+    #[arg(long)]
+    pub nvidia_model: Option<String>,
+    /// The Anthropic slot to replace: opus, sonnet, haiku, or custom.
+    #[arg(long)]
+    pub slot: Option<String>,
+    /// Custom Anthropic model id (used when --slot custom).
+    #[arg(long)]
+    pub anthropic_model_id: Option<String>,
+    /// Do not write to disk (preview only).
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -230,7 +324,7 @@ fn persist(cfg: &JsonConfig, path: Option<&std::path::Path>) -> Result<PathBuf, 
 ///
 /// This is the entry point used by `main` for non-server invocations. The
 /// server case (`command: None`) is handled by `main` directly.
-pub fn run_with_command(command: Command, cli: &Cli) -> i32 {
+pub async fn run_with_command(command: Command, cli: &Cli) -> i32 {
     match command {
         Command::Init => match run_init(&cli.json_config) {
             Ok(()) => 0,
@@ -253,7 +347,21 @@ pub fn run_with_command(command: Command, cli: &Cli) -> i32 {
                 1
             }
         },
-        Command::Model(a) => match run_model(a, &cli.json_config) {
+        Command::Model(a) => match run_model(a, &cli.json_config).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        Command::Claude(a) => match run_claude(a, &cli.json_config) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        Command::Antigravity(a) => match run_antigravity(a, &cli.json_config).await {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -469,7 +577,7 @@ fn set_provider_enabled(path: &Option<PathBuf>, name: &str, enabled: bool) -> Re
 // model
 // ---------------------------------------------------------------------------
 
-fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
+async fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
     match args.command {
         ModelCommand::List => {
             let cfg = load_or_empty(path.as_deref())?;
@@ -612,6 +720,8 @@ fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
         }
         ModelCommand::Enable(a) => set_model_enabled(path, &a.name, true),
         ModelCommand::Disable(a) => set_model_enabled(path, &a.name, false),
+        ModelCommand::Sync => run_model_sync(path).await,
+        ModelCommand::MapAnthropic(a) => run_map_anthropic(a, path).await,
     }
 }
 
@@ -634,6 +744,703 @@ fn set_model_enabled(path: &Option<PathBuf>, name: &str, enabled: bool) -> Resul
         p.display()
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// model sync / anthropic mapping
+// ---------------------------------------------------------------------------
+
+/// Build a runtime [`Config`] from the persistent JSON config so the CLI can
+/// reuse the server's discovery fetch (base URL + credential resolution).
+///
+/// Environment overrides are applied by the loader, so an `NVIDIA_API_KEY` in
+/// the environment is honored. Returns an error if no usable provider/key.
+fn build_runtime_config(path: &Option<PathBuf>) -> Result<crate::config::Config, Error> {
+    let json = load_or_empty(path.as_deref())?;
+    // Load without validating: the CLI discovery fetch only needs the provider
+    // base URL and credential, not a fully valid server configuration (e.g. a
+    // proxy API key is irrelevant here and would otherwise block the command).
+    // `load_unvalidated` applies env overrides and resolves secrets from env.
+    let mut cfg = crate::config::load_unvalidated(None)?;
+    crate::config::apply_json(&mut cfg, &json)?;
+    crate::config::reapply_env_overrides(&mut cfg);
+    // Mark the provider configured if a key resolved from env or JSON.
+    cfg.provider.nvidia.configured = cfg.provider.nvidia.api_key.is_some();
+    Ok(cfg)
+}
+
+/// Fetch the discovered NVIDIA model list using the configured provider.
+///
+/// Returns the model ids (sorted). Errors if the provider is not configured or
+/// the fetch fails. Never prints the credential.
+async fn fetch_discovered_models(
+    cfg: &crate::config::Config,
+) -> Result<Vec<crate::providers::nvidia::catalog::DiscoveredModel>, Error> {
+    if cfg.provider.nvidia.api_key.is_none() {
+        return Err(Error::BadRequest(
+            "no NVIDIA API key configured; set it with 'nvproxy provider set-key nvidia' \
+             or the NVIDIA_API_KEY environment variable"
+                .into(),
+        ));
+    }
+    let catalog = crate::providers::nvidia::catalog::ModelCatalog::from_config(cfg);
+    let snap = catalog.refresh().await;
+    if snap.is_empty() {
+        return Err(Error::BadRequest(
+            "failed to fetch the NVIDIA model list (provider unreachable or not configured)".into(),
+        ));
+    }
+    Ok(snap.models.values().cloned().collect())
+}
+
+/// `nvproxy model sync` — refresh the catalogue and report changes.
+async fn run_model_sync(path: &Option<PathBuf>) -> Result<(), Error> {
+    {
+        let cfg = build_runtime_config(path)?;
+        let result = fetch_discovered_models(&cfg).await;
+
+        let json = load_or_empty(path.as_deref())?;
+        let configured_count = json.models.len();
+
+        match result {
+            Ok(models) => {
+                let discovered_ids: std::collections::BTreeSet<String> =
+                    models.iter().map(|m| m.id.clone()).collect();
+                let known_ids: std::collections::BTreeSet<String> =
+                    json.models.values().map(|m| m.model_id.clone()).collect();
+
+                let new_ids: Vec<_> = discovered_ids.difference(&known_ids).collect();
+                let missing_ids: Vec<_> = known_ids.difference(&discovered_ids).collect();
+
+                println!("NVIDIA model catalogue refresh: succeeded");
+                println!("  discovered models:        {}", models.len());
+                println!("  new model ids:            {}", new_ids.len());
+                println!(
+                    "  configured models no longer present upstream: {}",
+                    missing_ids.len()
+                );
+                println!("  configured mappings:      {}", configured_count);
+                if !new_ids.is_empty() {
+                    println!();
+                    println!("New models available (first 20):");
+                    for id in new_ids.iter().take(20) {
+                        println!("  + {id}");
+                    }
+                    if new_ids.len() > 20 {
+                        println!("  … and {} more", new_ids.len() - 20);
+                    }
+                }
+                if !missing_ids.is_empty() {
+                    println!();
+                    println!("Configured models not seen upstream (kept, not removed):");
+                    for id in missing_ids.iter().take(20) {
+                        println!("  - {id}");
+                    }
+                }
+                println!();
+                println!("Mappings are never created or removed automatically.");
+                println!("Use 'nvproxy model map-anthropic' to map a model to a Claude slot.");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("NVIDIA model catalogue refresh: failed");
+                eprintln!("  {e}");
+                eprintln!("  configured mappings: {}", configured_count);
+                eprintln!("Existing configuration is unchanged.");
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The known Anthropic model slots a user can map to.
+const ANTHROPIC_SLOTS: [(&str, &str); 3] = [
+    ("opus", "Claude Opus"),
+    ("sonnet", "Claude Sonnet"),
+    ("haiku", "Claude Haiku"),
+];
+
+/// `nvproxy model map-anthropic` — map a discovered NVIDIA model to an
+/// Anthropic model slot, persisting an `anthropic_model_id` mapping.
+async fn run_map_anthropic(args: MapAnthropic, path: &Option<PathBuf>) -> Result<(), Error> {
+    {
+        let cfg = build_runtime_config(path)?;
+        let models = fetch_discovered_models(&cfg).await?;
+        let mut json = load_or_empty(path.as_deref())?;
+
+        // 1. Select the NVIDIA model.
+        let nvidia_model = match &args.nvidia_model {
+            Some(m) if !m.trim().is_empty() => {
+                // Validate it was discovered (warn but allow if not).
+                let target = m.trim();
+                if !models.iter().any(|d| d.id == target) {
+                    eprintln!(
+                        "warning: '{target}' was not found in the discovered list; using it anyway"
+                    );
+                }
+                target.to_string()
+            }
+            _ => {
+                println!("NVProxy — Anthropic Model Mapping");
+                println!();
+                println!("Discovered NVIDIA models:");
+                println!();
+                for (i, m) in models.iter().enumerate() {
+                    println!("[{}] {}", i + 1, m.id);
+                }
+                println!();
+                let selection = prompt_line("Select the NVIDIA model: ", "")?;
+                let idx: usize = selection
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::BadRequest("invalid selection".into()))?;
+                if idx == 0 || idx > models.len() {
+                    return Err(Error::BadRequest("selection out of range".into()));
+                }
+                models[idx - 1].id.clone()
+            }
+        };
+
+        // 2. Select the Anthropic slot.
+        let (slot_key, anthropic_id, display_name) = match &args.slot {
+            Some(s) => resolve_slot(s.trim(), args.anthropic_model_id.as_deref())?,
+            None => {
+                println!();
+                println!("Which Anthropic model should this replace?");
+                println!();
+                for (i, (_key, label)) in ANTHROPIC_SLOTS.iter().enumerate() {
+                    println!("[{}] {label}", i + 1);
+                }
+                println!("[{}] Custom Anthropic model ID", ANTHROPIC_SLOTS.len() + 1);
+                println!();
+                let selection = prompt_line("Select model slot: ", "")?;
+                let idx: usize = selection
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::BadRequest("invalid selection".into()))?;
+                if idx == 0 || idx > ANTHROPIC_SLOTS.len() + 1 {
+                    return Err(Error::BadRequest("selection out of range".into()));
+                }
+                if idx <= ANTHROPIC_SLOTS.len() {
+                    let (key, label) = ANTHROPIC_SLOTS[idx - 1];
+                    let aid = default_anthropic_id_for_slot(key);
+                    (key.to_string(), aid, label.to_string())
+                } else {
+                    let custom = prompt_line("Custom Anthropic model id: ", "")?;
+                    if custom.trim().is_empty() {
+                        return Err(Error::BadRequest(
+                            "custom model id must not be empty".into(),
+                        ));
+                    }
+                    (
+                        "custom".to_string(),
+                        custom.trim().to_string(),
+                        custom.trim().to_string(),
+                    )
+                }
+            }
+        };
+
+        // 3. Derive a stable registry alias and display name.
+        let slug = model_id_to_slug(&nvidia_model);
+        let registry_alias = format!("{slug}-{}", short_slot(&slot_key));
+        let display = format!("NVProxy {} ({nvidia_model})", slot_label(&slot_key));
+
+        println!();
+        println!("Selected NVIDIA model:");
+        println!("  {nvidia_model}");
+        println!();
+        println!("Selected Anthropic model:");
+        println!("  {display_name} ({anthropic_id})");
+        println!();
+        println!("NVProxy registry alias:");
+        println!("  {registry_alias}");
+        println!();
+
+        // 4. Confirm and persist.
+        if args.dry_run {
+            println!("dry-run: no changes written.");
+            return Ok(());
+        }
+        let confirm = prompt_line("Save mapping? [y/N] ", "n")?;
+        if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+            println!("aborted; no changes written.");
+            return Ok(());
+        }
+
+        upsert_anthropic_mapping(
+            &mut json,
+            &registry_alias,
+            &nvidia_model,
+            &anthropic_id,
+            &display,
+        )?;
+        let p = persist(&json, path.as_deref())?;
+        println!("mapping saved -> {}", p.display());
+        println!();
+        println!("Claude Code can now discover '{anthropic_id}'.");
+        Ok(())
+    }
+}
+
+/// Resolve a slot key ("opus"/"sonnet"/"haiku"/"custom") to (slot, anthropic_id, display).
+fn resolve_slot(slot: &str, custom_id: Option<&str>) -> Result<(String, String, String), Error> {
+    match slot.to_ascii_lowercase().as_str() {
+        "opus" | "sonnet" | "haiku" => {
+            let aid = default_anthropic_id_for_slot(slot);
+            Ok((slot.to_string(), aid, slot_label(slot).to_string()))
+        }
+        "custom" => {
+            let cid = custom_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                Error::BadRequest("--anthropic-model-id is required for --slot custom".to_string())
+            })?;
+            Ok((
+                "custom".to_string(),
+                cid.trim().to_string(),
+                cid.trim().to_string(),
+            ))
+        }
+        other => Err(Error::BadRequest(format!(
+            "unknown slot '{other}' (expected opus, sonnet, haiku, or custom)"
+        ))),
+    }
+}
+
+/// The default Anthropic-facing id for a standard slot.
+fn default_anthropic_id_for_slot(slot: &str) -> String {
+    format!("nvproxy-claude-{slot}")
+}
+
+/// A human label for a slot key.
+fn slot_label(slot: &str) -> &'static str {
+    match slot {
+        "opus" => "Opus",
+        "sonnet" => "Sonnet",
+        "haiku" => "Haiku",
+        _ => "Custom",
+    }
+}
+
+/// A short registry-friendly slot token.
+fn short_slot(slot: &str) -> &'static str {
+    match slot {
+        "opus" => "opus",
+        "sonnet" => "sonnet",
+        "haiku" => "haiku",
+        _ => "custom",
+    }
+}
+
+/// Convert a model id to a registry-friendly slug (lowercase, non-alnum → '-').
+fn model_id_to_slug(model_id: &str) -> String {
+    model_id
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+/// Insert or update a model entry carrying an Anthropic mapping.
+fn upsert_anthropic_mapping(
+    json: &mut JsonConfig,
+    alias: &str,
+    nvidia_model: &str,
+    anthropic_id: &str,
+    display: &str,
+) -> Result<(), Error> {
+    // Determine the provider: the default provider, else the sole provider.
+    let provider = json
+        .settings
+        .default_provider
+        .clone()
+        .or_else(|| {
+            if json.providers.len() == 1 {
+                json.providers.keys().next().cloned()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| Error::BadRequest("no provider configured to map against".to_string()))?;
+
+    // Validate the anthropic id is not already used by a *different* alias.
+    let dup = json
+        .models
+        .iter()
+        .any(|(k, m)| k != alias && m.anthropic_model_id.as_deref() == Some(anthropic_id));
+    if dup {
+        return Err(Error::BadRequest(format!(
+            "anthropic_model_id '{anthropic_id}' is already used by another model"
+        )));
+    }
+
+    let entry = json
+        .models
+        .entry(alias.to_string())
+        .or_insert_with(|| ModelEntry::new(provider.clone(), nvidia_model));
+    entry.provider = provider;
+    entry.model_id = nvidia_model.to_string();
+    entry.enabled = true;
+    entry.description = format!("NVIDIA model mapped to {display}");
+    entry.anthropic_model_id = Some(anthropic_id.to_string());
+    entry.anthropic_display_name = Some(display.to_string());
+
+    json.validate()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// claude configure
+// ---------------------------------------------------------------------------
+
+/// `nvproxy claude configure` — point Claude Code at the local nvproxy gateway.
+fn run_claude(args: ClaudeArgs, json_path: &Option<PathBuf>) -> Result<(), Error> {
+    match args.command {
+        ClaudeCommand::Configure(a) => run_claude_configure(a, json_path),
+    }
+}
+
+fn run_claude_configure(args: ClConfigure, json_path: &Option<PathBuf>) -> Result<(), Error> {
+    let json = load_or_empty(json_path.as_deref())?;
+
+    // Determine the base URL: explicit flag, else derive from the server config
+    // (host/port) so the default matches where nvproxy actually listens.
+    let base_url = match &args.base_url {
+        Some(u) if !u.trim().is_empty() => normalize_base_url(u.trim())?,
+        _ => {
+            let cfg = crate::config::load_unvalidated(None)?;
+            let host = if cfg.is_loopback() {
+                "127.0.0.1".to_string()
+            } else {
+                cfg.server.host.clone()
+            };
+            format!("http://{host}:{}", cfg.server.port)
+        }
+    };
+
+    // Determine the model override mapping.
+    let mut overrides: Vec<(String, String)> = Vec::new();
+    match (&args.override_model, &args.to_alias) {
+        (Some(m), Some(alias)) if !m.trim().is_empty() && !alias.trim().is_empty() => {
+            overrides.push((m.trim().to_string(), alias.trim().to_string()));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(Error::BadRequest(
+                "--override-model and --to-alias must be used together".to_string(),
+            ));
+        }
+        _ => {
+            // No explicit override: if exactly one Anthropic mapping exists, offer
+            // it; otherwise skip the override (discovery still lists models).
+            let mapped: Vec<_> = json
+                .models
+                .values()
+                .filter_map(|m| m.anthropic_model_id.as_deref())
+                .collect();
+            if mapped.len() == 1 {
+                println!("note: one Anthropic mapping is configured ({}).", mapped[0]);
+                println!(
+                    "      Pass --override-model <claude-id> --to-alias {} to pin a slot.",
+                    mapped[0]
+                );
+            }
+        }
+    }
+
+    // Resolve the auth token to write (only if explicitly requested).
+    let mut auth_token: Option<String> = None;
+    if args.write_auth_token {
+        // Prefer the configured proxy key; else generate/require one.
+        let configured = json
+            .settings
+            .proxy_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let token = match configured {
+            Some(t) => t,
+            None => {
+                return Err(Error::BadRequest(
+                    "no proxy API key is configured; set one with 'nvproxy config set-proxy-key' \
+                     before writing it to settings"
+                        .to_string(),
+                ));
+            }
+        };
+        // Explicit confirmation: the settings file will contain a plaintext secret.
+        println!();
+        println!("WARNING: this will write the local proxy API key into the Claude settings file");
+        println!("         in plaintext. The file will contain a local credential.");
+        let confirm = prompt_line("Write the auth token to settings? [y/N] ", "n")?;
+        if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+            println!("auth token not written; continuing without it.");
+        } else {
+            auth_token = Some(token);
+        }
+    }
+
+    // Show the exact changes and confirm before writing.
+    println!();
+    println!("Claude Code gateway configuration:");
+    println!("  base URL:  {base_url}");
+    if !overrides.is_empty() {
+        println!("  model overrides:");
+        for (claude_id, alias) in &overrides {
+            println!("    {claude_id} -> {alias}");
+        }
+    }
+    println!("  gateway model discovery: enabled");
+    println!(
+        "  auth token: {}",
+        if auth_token.is_some() {
+            "will be written (redacted here)"
+        } else {
+            "not written"
+        }
+    );
+
+    if args.dry_run {
+        println!();
+        println!("dry-run: no changes written.");
+        return Ok(());
+    }
+
+    let confirm = prompt_line("Apply these changes? [y/N] ", "n")?;
+    if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+        println!("aborted; no changes written.");
+        return Ok(());
+    }
+
+    let (update, path) = crate::storage::claude_settings::apply_gateway_settings(
+        &base_url,
+        &overrides,
+        auth_token.as_deref(),
+        args.settings_path.as_deref(),
+    )?;
+
+    println!();
+    println!("settings written to {}", path.display());
+    if update.will_backup {
+        println!("(a timestamped backup was created next to it)");
+    }
+    if !update.env_changes.is_empty() {
+        println!("env changes:");
+        for (k, v) in &update.env_changes {
+            println!("  {k} = {v}");
+        }
+    }
+    if !update.model_overrides.is_empty() {
+        println!("model overrides:");
+        for (k, v) in &update.model_overrides {
+            println!("  {k} -> {v}");
+        }
+    }
+
+    println!();
+    println!("Verify with Claude Code:");
+    println!("  claude --debug");
+    println!("  then inside Claude Code: /status and /model");
+    println!("The base URL should point at nvproxy and your NVIDIA-backed alias should appear.");
+    Ok(())
+}
+
+/// `nvproxy antigravity` — configure Antigravity CLI (agy) for the gateway.
+async fn run_antigravity(args: AntigravityArgs, json_path: &Option<PathBuf>) -> Result<(), Error> {
+    match args.command {
+        AntigravityCommand::Configure(a) => run_antigravity_configure(a, json_path).await,
+    }
+}
+
+/// Build a registry-friendly Antigravity model key from an NVIDIA model id.
+///
+/// The key is what the user passes to `agy --model <key>` or picks in `/model`.
+fn antigravity_model_key(model_id: &str) -> String {
+    format!("nvproxy-{}", model_id_to_slug(model_id))
+}
+
+/// A human label for an NVIDIA model id shown in `agy /model`.
+fn antigravity_model_label(model_id: &str) -> String {
+    format!("NVProxy {model_id}")
+}
+
+async fn run_antigravity_configure(
+    args: AgyConfigure,
+    json_path: &Option<PathBuf>,
+) -> Result<(), Error> {
+    let json = load_or_empty(json_path.as_deref())?;
+
+    // Determine the base URL: explicit flag, else derive from the server config.
+    let base_url = match &args.base_url {
+        Some(u) if !u.trim().is_empty() => normalize_base_url(u.trim())?,
+        _ => {
+            let cfg = crate::config::load_unvalidated(None)?;
+            let host = if cfg.is_loopback() {
+                "127.0.0.1".to_string()
+            } else {
+                cfg.server.host.clone()
+            };
+            format!("http://{host}:{}", cfg.server.port)
+        }
+    };
+
+    // Resolve which NVIDIA model ids to register as Antigravity custom models.
+    // Explicit `--model` flags win; otherwise offer the configured + discovered
+    // models. The id stored is the PLAIN upstream id nvproxy resolves — never a
+    // `gemini-api://` URI (Antigravity v1.6.1 passes such a scheme through
+    // verbatim as the model id and 404s).
+    let mut model_ids: Vec<String> = args
+        .models
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+
+    let mut discovery_note = String::new();
+    if model_ids.is_empty() {
+        // Try to offer discovered + configured models.
+        let mut seen = std::collections::BTreeSet::new();
+        for alias in json.models.keys() {
+            if let Some(entry) = json.models.get(alias) {
+                if !entry.model_id.trim().is_empty() {
+                    seen.insert(entry.model_id.clone());
+                }
+            }
+        }
+        // Best-effort discovery (never fatal): if the provider is reachable,
+        // offer the live catalogue too.
+        match build_runtime_config(json_path) {
+            Ok(cfg) => match fetch_discovered_models(&cfg).await {
+                Ok(discovered) => {
+                    for m in discovered {
+                        seen.insert(m.id);
+                    }
+                }
+                Err(e) => {
+                    discovery_note = format!("(model discovery unavailable: {e})");
+                }
+            },
+            Err(e) => {
+                discovery_note = format!("(model discovery unavailable: {e})");
+            }
+        }
+        model_ids = seen.into_iter().collect();
+    }
+
+    let specs: Vec<crate::storage::antigravity_settings::CustomModelSpec> = model_ids
+        .iter()
+        .map(|id| crate::storage::antigravity_settings::CustomModelSpec {
+            key: antigravity_model_key(id),
+            model_name: id.clone(),
+            label: antigravity_model_label(id),
+        })
+        .collect();
+
+    // The proxy key the user must put in GEMINI_API_KEY (the LOCAL proxy key,
+    // never the NVIDIA key). Resolved for display only; never written to the
+    // settings file.
+    let proxy_key_hint = json
+        .settings
+        .proxy_api_key
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .map(|_| "the configured nvproxy proxy key".to_string())
+        .unwrap_or_else(|| {
+            "your nvproxy proxy key (set one with 'nvproxy config set-proxy-key')".to_string()
+        });
+
+    println!();
+    println!("Antigravity CLI (agy) gateway configuration:");
+    println!("  settings file will set:  modelProvider = \"gemini\"");
+    if !specs.is_empty() {
+        println!("  and register {} custom model(s):", specs.len());
+        for spec in &specs {
+            println!("    {}  ->  {}", spec.key, spec.model_name);
+        }
+    } else {
+        println!("  (no models registered — pass --model MODEL_ID to add some)");
+    }
+    if !discovery_note.is_empty() {
+        println!("  {discovery_note}");
+    }
+    println!();
+    println!("Antigravity reads its credential and endpoint from ENVIRONMENT VARIABLES,");
+    println!("not from settings.json. Set these in your shell before running `agy`:");
+    println!();
+    println!("  Bash/Zsh:");
+    println!("    export GEMINI_API_KEY=\"<{}>\"", proxy_key_hint);
+    println!("    export GOOGLE_GEMINI_BASE_URL=\"{}\"", base_url);
+    println!();
+    println!("  PowerShell:");
+    println!("    $env:GEMINI_API_KEY = \"<{}>\"", proxy_key_hint);
+    println!("    $env:GOOGLE_GEMINI_BASE_URL = \"{}\"", base_url);
+    println!();
+    println!("GEMINI_API_KEY must be the LOCAL nvproxy proxy key, never the NVIDIA API key.");
+    println!("nvproxy injects the real NVIDIA credential on egress.");
+    println!();
+    println!("Note: this configures the Antigravity CLI (`agy`). The Antigravity desktop");
+    println!("application does not support a custom Gemini endpoint URL;");
+    println!("GOOGLE_GEMINI_BASE_URL does not redirect the desktop app.");
+
+    if args.dry_run {
+        println!();
+        println!("dry-run: no changes written.");
+        return Ok(());
+    }
+
+    let confirm = prompt_line("Write these settings to the file? [y/N] ", "n")?;
+    if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+        println!("aborted; no changes written.");
+        return Ok(());
+    }
+
+    let (update, path) = crate::storage::antigravity_settings::apply_gateway_settings(
+        args.settings_path.as_deref(),
+        &specs,
+    )?;
+
+    println!();
+    println!("settings written to {}", path.display());
+    if update.will_backup {
+        println!("(a timestamped backup was created next to it)");
+    }
+    if update.model_provider_set {
+        println!("modelProvider set to \"gemini\"");
+    } else {
+        println!("modelProvider was already \"gemini\" (unchanged)");
+    }
+    if !update.custom_models.is_empty() {
+        println!(
+            "custom models registered: {}",
+            update.custom_models.join(", ")
+        );
+    }
+
+    println!();
+    println!("Verify:");
+    println!(
+        "  curl -sS {}/v1beta/models -H \"x-goog-api-key: $GEMINI_API_KEY\"",
+        base_url
+    );
+    println!("  agy");
+    if !specs.is_empty() {
+        println!("Then select a model in Antigravity with `/model` (or `agy --model <key>`).");
+    } else {
+        println!("Then use Antigravity's model selection, or re-run with --model MODEL_ID.");
+    }
+    Ok(())
+}
+
+/// Normalize a base URL: strip a trailing `/v1` or `/` so it is the server root.
+fn normalize_base_url(url: &str) -> Result<String, Error> {
+    let mut u = url.trim_end_matches('/').to_string();
+    if u.ends_with("/v1") {
+        u.truncate(u.len() - 3);
+    }
+    u = u.trim_end_matches('/').to_string();
+    if u.is_empty() {
+        return Err(Error::BadRequest("base URL must not be empty".to_string()));
+    }
+    Ok(u)
 }
 
 // ---------------------------------------------------------------------------

@@ -36,6 +36,19 @@ const KNOWN_FIELDS: &[&str] = &[
 ///   enabled (in which case an error is returned) or a default is configured
 ///   and the name is empty.
 pub fn resolve_model(config: &Config, model: &str) -> Result<String, Error> {
+    resolve_model_with_allowed(config, model, &[])
+}
+
+/// Resolve the upstream model id, additionally accepting a set of pre-validated
+/// model ids (e.g. discovered NVIDIA models accepted under strict mode).
+///
+/// Behaves identically to [`resolve_model`], except that in strict mode an id
+/// present in `allowed` is passed through instead of rejected.
+pub fn resolve_model_with_allowed(
+    config: &Config,
+    model: &str,
+    allowed: &[String],
+) -> Result<String, Error> {
     let model = model.trim();
     if model.is_empty() {
         // Empty model: use the default if configured.
@@ -49,6 +62,9 @@ pub fn resolve_model(config: &Config, model: &str) -> Result<String, Error> {
         return Ok(target.clone());
     }
     if config.models.strict {
+        if allowed.iter().any(|a| a == model) {
+            return Ok(model.to_string());
+        }
         return Err(Error::UnknownModel(model.to_string()));
     }
     Ok(model.to_string())

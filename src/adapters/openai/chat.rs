@@ -9,16 +9,36 @@ use serde_json::Value;
 use super::super::traits::{NormalizedRequest, ProtocolAdapter};
 use crate::config::Config;
 use crate::errors::Error;
-use crate::providers::nvidia::request::{ChatRequestSpec, build_chat_request, resolve_model};
+use crate::providers::nvidia::request::{
+    ChatRequestSpec, build_chat_request, resolve_model_with_allowed,
+};
 
 /// The OpenAI Chat Completions protocol adapter.
 pub struct OpenAiChatAdapter {
     config: std::sync::Arc<Config>,
+    /// Model ids additionally accepted under strict mode (e.g. discovered
+    /// NVIDIA models validated against the catalogue by the route). Empty by
+    /// default, preserving the original alias-only strict behavior.
+    strict_allowed: std::sync::Arc<Vec<String>>,
 }
 
 impl OpenAiChatAdapter {
     pub fn new(config: std::sync::Arc<Config>) -> Self {
-        Self { config }
+        Self {
+            config,
+            strict_allowed: std::sync::Arc::new(Vec::new()),
+        }
+    }
+
+    /// Build an adapter that also accepts the given model ids under strict mode.
+    pub fn with_strict_allowed(
+        config: std::sync::Arc<Config>,
+        strict_allowed: Vec<String>,
+    ) -> Self {
+        Self {
+            config,
+            strict_allowed: std::sync::Arc::new(strict_allowed),
+        }
     }
 }
 
@@ -40,7 +60,7 @@ impl ProtocolAdapter for OpenAiChatAdapter {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let model = resolve_model(&self.config, &model_field)?;
+        let model = resolve_model_with_allowed(&self.config, &model_field, &self.strict_allowed)?;
 
         // Build the outbound request, preserving unknown fields.
         let spec = ChatRequestSpec {

@@ -129,6 +129,7 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
             request_id,
             permit,
             &headers,
+            state.metrics.clone(),
         )
         .await
     } else {
@@ -141,6 +142,7 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
             request_id,
             permit,
             &headers,
+            state.metrics.clone(),
         )
         .await
     }
@@ -187,6 +189,7 @@ async fn handle_non_stream(
     request_id: RequestId,
     _permit: tokio::sync::OwnedSemaphorePermit,
     headers: &HeaderMap,
+    client_metrics: std::sync::Arc<crate::state::Metrics>,
 ) -> Response {
     let retry_config = client.config().retry.clone();
     let body = openai_body.clone();
@@ -199,6 +202,15 @@ async fn handle_non_stream(
 
     match result {
         Ok((value, _upstream_headers)) => {
+            // Record actual token usage from the upstream usage field (if any).
+            if let Some(usage) = crate::providers::nvidia::response::extract_usage(&value) {
+                client_metrics.record_usage(
+                    usage.input,
+                    usage.output,
+                    usage.reasoning,
+                    usage.cached_input,
+                );
+            }
             // Record (without logging content) whether the upstream returned
             // reasoning, for safe observability.
             if let Some(choice) = value
@@ -252,6 +264,7 @@ async fn handle_stream(
     request_id: RequestId,
     permit: tokio::sync::OwnedSemaphorePermit,
     headers: &HeaderMap,
+    client_metrics: std::sync::Arc<crate::state::Metrics>,
 ) -> Response {
     // Start the upstream streaming request.
     let response = match client.chat_completion_stream(openai_body, headers).await {
@@ -269,7 +282,13 @@ async fn handle_stream(
     let translator = AnthropicStreamTranslator::new(message_id, client_model, reasoning_mode);
 
     // Build the finalizing stream that owns the translator, guard, and permit.
-    let stream = AnthropicStream::new(response.bytes_stream(), translator, guard, permit);
+    let stream = AnthropicStream::new(
+        response.bytes_stream(),
+        translator,
+        guard,
+        permit,
+        client_metrics,
+    );
 
     let mut builder = axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -300,6 +319,8 @@ struct AnthropicStream {
     translator: AnthropicStreamTranslator,
     guard: Option<RequestGuard>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Metrics for capturing upstream token usage from SSE chunks.
+    metrics: Option<std::sync::Arc<crate::state::Metrics>>,
     /// Buffer of translated frames not yet emitted.
     pending: Vec<u8>,
     done: bool,
@@ -311,12 +332,14 @@ impl AnthropicStream {
         translator: AnthropicStreamTranslator,
         guard: RequestGuard,
         permit: tokio::sync::OwnedSemaphorePermit,
+        metrics: std::sync::Arc<crate::state::Metrics>,
     ) -> Self {
         Self {
             inner: Box::pin(inner),
             translator,
             guard: Some(guard),
             _permit: Some(permit),
+            metrics: Some(metrics),
             pending: Vec::new(),
             done: false,
         }
@@ -343,6 +366,11 @@ impl Stream for AnthropicStream {
 
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
+                // Capture upstream token usage from the raw OpenAI chunk before
+                // translation (best-effort; never blocks forwarding).
+                if let Some(metrics) = &self.metrics {
+                    crate::routes::chat::capture_stream_usage(metrics, &bytes);
+                }
                 let chunk = String::from_utf8_lossy(&bytes);
                 match self.translator.push(&chunk) {
                     Ok(frames) => {
@@ -403,18 +431,57 @@ impl AnthropicStream {
 /// `POST /v1/messages/count_tokens` — token counting.
 ///
 /// NVIDIA Chat Completions provides no generic preflight token-count operation,
-/// so this endpoint is intentionally unavailable. We return a well-formed
-/// Anthropic-compatible not-found response rather than fabricating an exact
-/// count. Claude Code falls back to its approximate context-usage calculation.
-pub async fn count_tokens() -> Response {
-    let body = axum::Json(serde_json::json!({
-        "type": "error",
-        "error": {
-            "type": "not_found_error",
-            "message": "Token counting is not supported by this gateway. The upstream provider does not expose a preflight token-count operation; clients should use their local approximate context-usage calculation."
-        }
-    }));
-    (StatusCode::NOT_FOUND, body).into_response()
+/// so this endpoint returns a **clearly-labeled estimate** rather than an exact
+/// count. The response carries `x-nvproxy-token-count-mode: estimated` so
+/// clients never mistake it for an exact tokenizer result.
+///
+/// The estimate walks `system`, `messages`, and `tools`. Multimodal content
+/// that cannot be tokenized without the model's vision tokenizer is reported
+/// via the `x-nvproxy-token-count-approximate` header.
+pub async fn count_tokens(State(state): State<AppState>, body: Bytes) -> Response {
+    // Enforce the body-size limit.
+    if body.len() > state.config.server.max_request_body_bytes {
+        state
+            .metrics
+            .rejected_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return anthropic_error_response(Error::PayloadTooLarge {
+            limit: state.config.server.max_request_body_bytes,
+        });
+    }
+
+    let incoming: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return anthropic_error_response(Error::InvalidJson(e.to_string())),
+    };
+
+    // The model field is part of the Anthropic contract but is not needed to
+    // estimate the count.
+    let _model = incoming.get("model").and_then(|v| v.as_str()).unwrap_or("");
+
+    let estimate =
+        crate::providers::nvidia::tokenizer::estimate_anthropic_request_tokens(&incoming);
+
+    let mut response = (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "input_tokens": estimate.input_tokens })),
+    )
+        .into_response();
+
+    // Mark the result as an estimate; never claim exactness.
+    response.headers_mut().insert(
+        "x-nvproxy-token-count-mode",
+        axum::http::HeaderValue::from_static(estimate.mode.as_str()),
+    );
+    if estimate.has_uncountable_content {
+        response.headers_mut().insert(
+            "x-nvproxy-token-count-approximate",
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    add_anthropic_headers(&mut response);
+
+    response
 }
 
 /// `GET|HEAD /api/hello` — lightweight connection-warming endpoint.

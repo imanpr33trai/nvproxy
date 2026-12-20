@@ -11,15 +11,21 @@ tool-call support, streaming behavior, and known limitations.
 | Anthropic Messages | `POST /v1/messages` | **Implemented (V2)** | Yes | Yes | Yes |
 | Anthropic reasoning → thinking | `POST /v1/messages` | **Implemented (V2)** | Yes | Yes | — |
 | Anthropic model discovery | `GET /v1/models` | **New compatibility** | — | — | — |
-| Anthropic token counting | `POST /v1/messages/count_tokens` | Optional/unavailable | — | — | — |
+| Dynamic NVIDIA model discovery | `GET /v1/models` | **Implemented** | — | — | — |
+| Anthropic token counting | `POST /v1/messages/count_tokens` | **Implemented (estimate)** | — | — | — |
+| Gemini GenerateContent | `POST /v1beta/models/{model}:generateContent` | **Implemented** | — | Yes | Yes |
+| Gemini streaming | `POST /v1beta/models/{model}:streamGenerateContent` | **Implemented** | Yes | — | Yes |
+| Gemini model discovery | `GET /v1beta/models` | **Implemented** | — | — | — |
+| Gemini token counting | `POST /v1beta/models/{model}:countTokens` | **Implemented (estimate)** | — | — | — |
 | Claude Code connection warming | `GET/HEAD /api/hello` | **New** | — | — | — |
 | OpenAI Responses | `POST /v1/responses` | Existing status retained (not implemented) | — | — | — |
 
-> **Scope rule**: the OpenAI Chat Completions and Anthropic Messages adapters
-> are both registered and share one server, NVIDIA client, config, auth,
-> concurrency, and metrics system. The OpenAI Responses adapter remains an
-> explicit stub that returns an error rather than pretending to support the
-> protocol.
+> **Scope rule**: the OpenAI Chat Completions, Anthropic Messages, and Gemini
+> GenerateContent adapters are all registered and share one server, NVIDIA
+> client, config, auth, concurrency, and metrics system. The OpenAI Responses
+> adapter remains an explicit stub that returns an error rather than pretending
+> to support the protocol. See [docs/GEMINI_COMPATIBILITY.md](GEMINI_COMPATIBILITY.md)
+> for the Gemini feature set and limitations.
 
 The Anthropic Messages adapter translates between the Anthropic protocol and
 NVIDIA Chat Completions in both directions, including streaming SSE, tool calls,
@@ -38,7 +44,12 @@ feature set, translation tables, and limitations.
 | GET | `/v1/models` | Yes | Model listing (OpenAI or Anthropic format). |
 | POST | `/v1/chat/completions` | Yes | OpenAI-compatible chat proxy. |
 | POST | `/v1/messages` | Yes | Anthropic Messages API (Claude Code). |
-| POST | `/v1/messages/count_tokens` | Yes | Anthropic token counting (unavailable). |
+| POST | `/v1/messages/count_tokens` | Yes | Anthropic token counting (labeled estimate). |
+| GET | `/v1beta/models` | Yes | Gemini model listing. |
+| GET | `/v1beta/models/{model}` | Yes | Gemini get-model. |
+| POST | `/v1beta/models/{model}:generateContent` | Yes | Gemini generation. |
+| POST | `/v1beta/models/{model}:streamGenerateContent` | Yes | Gemini streaming. |
+| POST | `/v1beta/models/{model}:countTokens` | Yes | Gemini token counting (labeled estimate). |
 | GET/HEAD | `/api/hello` | No | Claude Code connection warming. |
 | GET | `/metrics` | No | Operational metrics. |
 

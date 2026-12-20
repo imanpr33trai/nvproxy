@@ -62,7 +62,34 @@ pub async fn chat_completions(
     };
 
     // Normalize via the OpenAI adapter (resolves model, validates, preserves fields).
-    let adapter = OpenAiChatAdapter::new(state.config.clone());
+    // Under strict mode, also accept model ids validated against the dynamic
+    // catalogue (so a discovered NVIDIA model works without a per-model alias),
+    // while still rejecting arbitrary unknown ids. The adapter is synchronous,
+    // so the catalogue check is done here and the accepted id is passed in.
+    let adapter = if state.config.models.strict {
+        let requested = incoming
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_configured = state.config.models.aliases.contains_key(&requested)
+            || state.config.models.default_model.as_deref() == Some(requested.as_str());
+        let allowed = if is_configured || requested.is_empty() {
+            Vec::new()
+        } else if state
+            .catalog
+            .is_known_model(&state.config, &requested)
+            .await
+        {
+            vec![requested]
+        } else {
+            return error_response(Error::UnknownModel(requested));
+        };
+        OpenAiChatAdapter::with_strict_allowed(state.config.clone(), allowed)
+    } else {
+        OpenAiChatAdapter::new(state.config.clone())
+    };
     let normalized = match adapter.normalize(incoming) {
         Ok(n) => n,
         Err(e) => return error_response(e),
@@ -87,13 +114,32 @@ pub async fn chat_completions(
     };
 
     if normalized.stream {
-        handle_stream(client, normalized, guard, request_id, permit, &headers).await
+        handle_stream(
+            client,
+            normalized,
+            guard,
+            request_id,
+            permit,
+            &headers,
+            state.metrics.clone(),
+        )
+        .await
     } else {
-        handle_non_stream(client, normalized, guard, request_id, permit, &headers).await
+        handle_non_stream(
+            client,
+            normalized,
+            guard,
+            request_id,
+            permit,
+            &headers,
+            state.metrics.clone(),
+        )
+        .await
     }
 }
 
 /// Handle a non-streaming request: forward and return the JSON response.
+#[allow(clippy::too_many_arguments)]
 async fn handle_non_stream(
     client: NvidiaClient<'_>,
     normalized: crate::adapters::traits::NormalizedRequest,
@@ -101,6 +147,7 @@ async fn handle_non_stream(
     request_id: RequestId,
     _permit: tokio::sync::OwnedSemaphorePermit,
     headers: &HeaderMap,
+    client_metrics: std::sync::Arc<crate::state::Metrics>,
 ) -> Response {
     // Run the upstream call with bounded retries (disabled by default). Retries
     // apply only to non-streaming requests; a streaming response is never
@@ -116,6 +163,15 @@ async fn handle_non_stream(
 
     match result {
         Ok((value, upstream_headers)) => {
+            // Record actual token usage from the upstream usage field (if any).
+            if let Some(usage) = crate::providers::nvidia::response::extract_usage(&value) {
+                client_metrics.record_usage(
+                    usage.input,
+                    usage.output,
+                    usage.reasoning,
+                    usage.cached_input,
+                );
+            }
             // Record success and return the upstream response with sanitized headers.
             let mut response = (StatusCode::OK, Json(value)).into_response();
             // Forward sanitized upstream headers (excluding hop-by-hop and
@@ -144,6 +200,7 @@ async fn handle_non_stream(
 /// `bytes_stream()` and pipe it through Axum's streaming body. The concurrency
 /// permit is held for the lifetime of the stream (the `_permit` in the caller
 /// is moved into this function's scope and dropped only when the stream ends).
+#[allow(clippy::too_many_arguments)]
 async fn handle_stream(
     client: NvidiaClient<'_>,
     normalized: crate::adapters::traits::NormalizedRequest,
@@ -151,6 +208,7 @@ async fn handle_stream(
     request_id: RequestId,
     permit: tokio::sync::OwnedSemaphorePermit,
     headers: &HeaderMap,
+    client_metrics: std::sync::Arc<crate::state::Metrics>,
 ) -> Response {
     // Start the upstream streaming request.
     let response = match client
@@ -195,6 +253,7 @@ async fn handle_stream(
         inner: mapped,
         guard,
         _permit: permit,
+        metrics: Some(client_metrics),
     };
 
     match builder.body(Body::from_stream(guarded_stream)) {
@@ -217,6 +276,7 @@ struct GuardedStream<S> {
     inner: S,
     guard: RequestGuard,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    metrics: Option<std::sync::Arc<crate::state::Metrics>>,
 }
 
 impl<S> futures::Stream for GuardedStream<S>
@@ -230,6 +290,15 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let result = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+
+        // Capture usage from any chunk that carries a `usage` object (the final
+        // usage chunk in OpenAI streaming). Best-effort; never blocks forwarding.
+        if let Some(metrics) = &self.metrics {
+            if let std::task::Poll::Ready(Some(Ok(bytes))) = &result {
+                capture_stream_usage(metrics, bytes);
+            }
+        }
+
         match &result {
             // Stream finished normally: record success.
             std::task::Poll::Ready(None) => self.guard.success(),
@@ -238,6 +307,36 @@ where
             _ => {}
         }
         result
+    }
+}
+
+/// Scan an SSE chunk for a `usage` object and record it.
+///
+/// Streaming usage arrives in a final `data:` line (often with empty choices).
+/// This is best-effort and never fails the stream: malformed chunks are ignored.
+pub(crate) fn capture_stream_usage(metrics: &crate::state::Metrics, bytes: &Bytes) {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:").map(|s| s.trim()) else {
+            continue;
+        };
+        if data == "[DONE]" || data.is_empty() {
+            continue;
+        }
+        if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) {
+            if let Some(usage) = crate::providers::nvidia::response::extract_stream_usage(&chunk) {
+                if usage.is_some() {
+                    metrics.record_usage(
+                        usage.input,
+                        usage.output,
+                        usage.reasoning,
+                        usage.cached_input,
+                    );
+                    // Usage arrives once per stream; stop scanning.
+                    return;
+                }
+            }
+        }
     }
 }
 

@@ -22,6 +22,16 @@ pub async fn metrics(State(state): State<AppState>) -> Json<Value> {
         "cancelled_requests": snap.cancelled_requests,
         "retry_count": snap.retry_count,
         "avg_latency_ms": snap.avg_latency_ms,
+        // Actual token usage from upstream responses (not estimates).
+        "input_tokens": snap.input_tokens,
+        "output_tokens": snap.output_tokens,
+        "reasoning_tokens": snap.reasoning_tokens,
+        "cached_input_tokens": snap.cached_input_tokens,
+        // Gemini-protocol counters (bounded; no high-cardinality labels).
+        "gemini_requests": snap.gemini_requests,
+        "gemini_streaming_requests": snap.gemini_streaming_requests,
+        "gemini_failed_requests": snap.gemini_failed_requests,
+        "gemini_tool_call_requests": snap.gemini_tool_call_requests,
     }))
 }
 

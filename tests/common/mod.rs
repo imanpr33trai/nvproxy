@@ -103,7 +103,7 @@ pub async fn spawn_mock_provider(mock: MockConfig) -> MockProvider {
 
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/models", post(models))
+        .route("/v1/models", post(models).get(models_list))
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -344,6 +344,23 @@ async fn models() -> Response {
         "object": "list",
         "data": [
             {"id": "nvidia/mock-model", "object": "model", "owned_by": "nvidia"}
+        ]
+    });
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        response.to_string(),
+    )
+        .into_response()
+}
+
+/// The mock GET /v1/models handler (used by dynamic discovery).
+async fn models_list() -> Response {
+    let response = json!({
+        "object": "list",
+        "data": [
+            {"id": "nvidia/mock-model", "object": "model", "owned_by": "nvidia"},
+            {"id": "discovered/extra-model", "object": "model", "owned_by": "discovered"}
         ]
     });
     (
