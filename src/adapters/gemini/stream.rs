@@ -67,6 +67,10 @@ pub struct GeminiStreamTranslator {
     input_tokens: Option<u64>,
     /// Cumulative output tokens reported by the upstream (if any).
     output_tokens: Option<u64>,
+    /// Reasoning token breakdown reported by the upstream (subset of output).
+    reasoning_tokens: Option<u64>,
+    /// Cached input token breakdown reported by the upstream (if any).
+    cached_tokens: Option<u64>,
     /// Whether reasoning was observed (observability only; content never logged).
     reasoning_present: bool,
     /// Whether an error occurred upstream (terminal).
@@ -85,6 +89,8 @@ impl GeminiStreamTranslator {
             finish_reason: None,
             input_tokens: None,
             output_tokens: None,
+            reasoning_tokens: None,
+            cached_tokens: None,
             reasoning_present: false,
             errored: false,
         }
@@ -218,11 +224,14 @@ impl GeminiStreamTranslator {
             }
         };
 
-        Ok(Some(self.translate_chunk(&chunk)?))
+        self.translate_chunk(&chunk)
     }
 
     /// Translate one parsed OpenAI chunk into a Gemini SSE frame.
-    fn translate_chunk(&mut self, chunk: &Value) -> Result<String, String> {
+    ///
+    /// Returns `Ok(None)` for chunks that carry nothing client-visible (see the
+    /// empty-frame suppression below).
+    fn translate_chunk(&mut self, chunk: &Value) -> Result<Option<String>, String> {
         self.capture_usage(chunk);
 
         let mut parts: Vec<Value> = Vec::new();
@@ -267,29 +276,29 @@ impl GeminiStreamTranslator {
             }
         }
 
-        // If there were no parts and no finish/usage, this is a keep-alive or
-        // role-only chunk; still emit a chunk so the client sees activity, but
-        // an empty candidate parts array is valid.
-        let mut candidate = json!({ "index": 0 });
-        if !parts.is_empty() {
-            candidate["content"] = json!({ "role": "model", "parts": parts });
+        // Skip chunks that carry no client-visible content parts. This covers:
+        //  - reasoning-only / role-only deltas (under the default policy),
+        //  - usage-only chunks (NVIDIA's final usage is surfaced on the terminal
+        //    chunk emitted by `finish()`), and
+        //  - the finish_reason chunk itself (its finish reason is captured in
+        //    `self.finish_reason` and emitted on the terminal `finish()` chunk).
+        // Emitting an empty-candidate frame for any of these would be noise.
+        if parts.is_empty() {
+            return Ok(None);
         }
 
-        let mut out = json!({
+        let candidate = json!({
+            "index": 0,
+            "content": { "role": "model", "parts": parts },
+        });
+
+        let out = json!({
             "candidates": [candidate],
             "modelVersion": self.model,
         });
-        // Include usage on the chunk where it arrives (the final usage chunk).
-        if let Some(usage) = self.build_usage() {
-            // Only attach usage when this chunk actually carried it, to avoid
-            // repeating it on every chunk.
-            if chunk.get("usage").is_some() {
-                out["usageMetadata"] = usage;
-            }
-        }
 
         self.started = true;
-        Ok(sse_data_frame(&out))
+        Ok(Some(sse_data_frame(&out)))
     }
 
     /// Accumulate one tool-call delta. Returns a completed `functionCall` part
@@ -376,26 +385,57 @@ impl GeminiStreamTranslator {
     }
 
     /// Capture input/output token counts from a chunk's usage object.
+    ///
+    /// Also captures reasoning and cached token breakdowns when NVIDIA reports
+    /// them, so they can be surfaced as Gemini `usageMetadata` detail fields.
+    /// Reasoning tokens are a *breakdown* of `completion_tokens` (already
+    /// counted in `output_tokens`), never added on top.
     fn capture_usage(&mut self, chunk: &Value) {
-        if let Some(usage) = chunk.get("usage") {
-            if let Some(t) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
-                self.input_tokens = Some(t);
-            }
-            if let Some(t) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
-                self.output_tokens = Some(t);
-            }
+        let Some(usage) = chunk.get("usage") else {
+            return;
+        };
+        if let Some(t) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+            self.input_tokens = Some(t);
+        }
+        if let Some(t) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
+            self.output_tokens = Some(t);
+        }
+        if let Some(t) = usage
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_u64())
+        {
+            self.reasoning_tokens = Some(t);
+        }
+        if let Some(t) = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_u64())
+        {
+            self.cached_tokens = Some(t);
         }
     }
 
     /// Build Gemini usageMetadata from captured counts.
+    ///
+    /// Only reports `thoughtsTokenCount` / `cachedContentTokenCount` when the
+    /// upstream actually provided them. Reasoning tokens are a subset of
+    /// `candidatesTokenCount`, so they are never added into the total.
     fn build_usage(&self) -> Option<Value> {
         let input = self.input_tokens?;
         let output = self.output_tokens?;
-        Some(json!({
+        let mut usage = json!({
             "promptTokenCount": input,
             "candidatesTokenCount": output,
             "totalTokenCount": input + output,
-        }))
+        });
+        if let Some(r) = self.reasoning_tokens {
+            usage["thoughtsTokenCount"] = json!(r);
+        }
+        if let Some(c) = self.cached_tokens {
+            usage["cachedContentTokenCount"] = json!(c);
+        }
+        Some(usage)
     }
 }
 
@@ -485,6 +525,33 @@ mod tests {
         assert!(fin.contains("\"finishReason\":\"STOP\""));
         assert!(fin.contains("\"promptTokenCount\":10"));
         assert!(fin.contains("\"candidatesTokenCount\":5"));
+    }
+
+    #[test]
+    fn usage_in_finish_chunk_is_emitted() {
+        // Real NVIDIA sends the usage object in the SAME chunk as the final
+        // finish_reason (not a separate usage-only chunk). The usage is captured
+        // and surfaced on the terminal chunk emitted by `finish()`, including the
+        // reasoning/cached breakdowns.
+        let mut t = translator();
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"One\"}}]}\n\n",
+        );
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":29,\"completion_tokens\":129,\"total_tokens\":158,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":122}}}\n\n",
+        );
+        let fin = t.finish(false).unwrap().concat();
+        // The terminal chunk carries the finish reason AND the usageMetadata.
+        assert!(
+            fin.contains("usageMetadata"),
+            "terminal chunk should emit usageMetadata: {fin}"
+        );
+        assert!(fin.contains("\"promptTokenCount\":29"));
+        assert!(fin.contains("\"candidatesTokenCount\":129"));
+        assert!(fin.contains("\"thoughtsTokenCount\":122"));
+        assert!(fin.contains("\"finishReason\":\"STOP\""));
     }
 
     #[test]

@@ -344,6 +344,9 @@ async fn generate_content_inner(
     };
     if stream {
         openai_body["stream"] = json!(true);
+        // Ask NVIDIA to include a final usage chunk in the stream so Gemini
+        // clients receive `usageMetadata`. Without this, NVIDIA omits usage.
+        openai_body["stream_options"] = json!({ "include_usage": true });
     }
 
     let mut guard = RequestGuard::new(state.metrics.clone());
