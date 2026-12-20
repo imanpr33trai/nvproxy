@@ -707,7 +707,8 @@ async fn claude_code_fixture_unknown_fields_ignored() {
 }
 
 #[tokio::test]
-async fn count_tokens_returns_not_found() {
+async fn count_tokens_returns_estimate_not_error() {
+    // The endpoint now returns a clearly-labeled estimate (not a 404).
     let mock = spawn_mock_provider(Default::default()).await;
     let state = anthropic_state(&mock.base_url);
     let (base, _handle) = spawn_proxy(state).await;
@@ -722,10 +723,13 @@ async fn count_tokens_returns_not_found() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-nvproxy-token-count-mode").unwrap(),
+        "estimated"
+    );
     let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["type"], "error");
-    assert_eq!(body["error"]["type"], "not_found_error");
+    assert!(body["input_tokens"].as_u64().unwrap() > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -858,4 +862,131 @@ async fn non_streaming_reasoning_becomes_thinking_block() {
             .iter()
             .all(|b| b["type"] != "thinking")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Token counting (/v1/messages/count_tokens)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn count_tokens_returns_estimated_count_with_mode_header() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = anthropic_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("anthropic-version", "2023-06-01")
+        .json(&serde_json::json!({
+            "model": "nvproxy-anthropic-coding",
+            "system": "You are a coding assistant.",
+            "messages": [{"role": "user", "content": "Explain Rust ownership in two sentences."}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    // The result is explicitly marked as an estimate, never exact.
+    assert_eq!(
+        resp.headers().get("x-nvproxy-token-count-mode").unwrap(),
+        "estimated"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["input_tokens"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn count_tokens_scales_with_content() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = anthropic_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+    let client = reqwest::Client::new();
+
+    let small = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send().await.unwrap();
+    let small_body: serde_json::Value = small.json().await.unwrap();
+
+    let large = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi ".repeat(500)}]
+        }))
+        .send().await.unwrap();
+    let large_body: serde_json::Value = large.json().await.unwrap();
+
+    assert!(
+        large_body["input_tokens"].as_u64().unwrap() > small_body["input_tokens"].as_u64().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn count_tokens_flags_image_content() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = anthropic_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "abc"}}
+            ]}]
+        }))
+        .send().await.unwrap();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-nvproxy-token-count-approximate").unwrap(),
+        "true"
+    );
+}
+
+#[tokio::test]
+async fn count_tokens_rejects_invalid_json() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = anthropic_state(&mock.base_url);
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("content-type", "application/json")
+        .body("{ not valid json")
+        .send().await.unwrap();
+
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["type"], "error");
+}
+
+#[tokio::test]
+async fn count_tokens_requires_auth() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = anthropic_state_auth(&mock.base_url, "test-proxy-key");
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    // No auth header.
+    let resp = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({"model": "m", "messages": []}))
+        .send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+
+    // With the proxy key.
+    let resp = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-api-key", "test-proxy-key")
+        .json(&serde_json::json!({"model": "m", "messages": []}))
+        .send().await.unwrap();
+    assert_eq!(resp.status(), 200);
 }

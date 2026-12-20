@@ -201,3 +201,94 @@ async fn malformed_upstream_response_is_handled() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "upstream_error");
 }
+
+// ---------------------------------------------------------------------------
+// Token usage tracking (actual upstream usage -> metrics)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn non_streaming_usage_is_recorded_in_metrics() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = test_state(&mock.base_url);
+    // Keep a clone to read metrics after the request (shares Arc<Metrics>).
+    let metrics = state.metrics.clone();
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nvidia/mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let snap = metrics.snapshot();
+    // The mock reports prompt_tokens=10, completion_tokens=5.
+    assert_eq!(snap.input_tokens, 10);
+    assert_eq!(snap.output_tokens, 5);
+}
+
+#[tokio::test]
+async fn streaming_usage_is_recorded_in_metrics() {
+    // The mock streams only when its config enables streaming.
+    let mock = spawn_mock_provider(common::MockConfig {
+        stream: true,
+        ..Default::default()
+    })
+    .await;
+    let state = test_state(&mock.base_url);
+    let metrics = state.metrics.clone();
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nvidia/mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // Drain the stream so the usage chunk is processed.
+    let bytes = resp.bytes().await.unwrap();
+    assert!(!bytes.is_empty());
+
+    let snap = metrics.snapshot();
+    // The mock's usage chunk reports prompt_tokens=10, completion_tokens=5.
+    assert_eq!(snap.input_tokens, 10);
+    assert_eq!(snap.output_tokens, 5);
+}
+
+#[tokio::test]
+async fn usage_not_double_counted_between_adapters() {
+    // A single OpenAI request must record usage exactly once (not twice via a
+    // shared provider layer).
+    let mock = spawn_mock_provider(Default::default()).await;
+    let state = test_state(&mock.base_url);
+    let metrics = state.metrics.clone();
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nvidia/mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let snap = metrics.snapshot();
+    // Exactly 10 input / 5 output — not doubled.
+    assert_eq!(snap.input_tokens, 10);
+    assert_eq!(snap.output_tokens, 5);
+}
