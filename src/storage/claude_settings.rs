@@ -210,7 +210,7 @@ fn set_env(
 /// Create a timestamped backup of `file` next to it. Best-effort: a failure to
 /// back up is reported but the caller may still proceed (the original is only
 /// replaced atomically after this point).
-fn backup_file(file: &Path) -> Result<PathBuf, Error> {
+pub(crate) fn backup_file(file: &Path) -> Result<PathBuf, Error> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -231,7 +231,7 @@ fn backup_file(file: &Path) -> Result<PathBuf, Error> {
 
 /// Write `bytes` to a temp file beside `target`, then rename atomically with
 /// owner-only permissions on Unix. Cleans up the temp file on failure.
-fn write_settings_atomic(target: &Path, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn write_settings_atomic(target: &Path, bytes: &[u8]) -> Result<(), Error> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             Error::BadRequest(format!(

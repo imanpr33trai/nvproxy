@@ -5,6 +5,7 @@
 //! file writes, and platform-specific paths. Credential storage is isolated
 //! behind [`store`] so an OS keyring backend can be added later.
 
+pub mod antigravity_settings;
 pub mod claude_settings;
 pub mod json_config;
 pub mod paths;

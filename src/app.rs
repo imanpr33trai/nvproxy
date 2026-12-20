@@ -30,6 +30,17 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/messages/count_tokens",
             axum::routing::post(routes::count_tokens),
         )
+        // Google Gemini GenerateContent API.
+        //
+        // Gemini uses `:action` suffixes on the model segment (e.g.
+        // `/v1beta/models/{model}:generateContent`). Axum allows only one
+        // parameter per path segment, so these are matched by a catch-all and
+        // the `model:action` is parsed in the handler.
+        .route("/v1beta/models", axum::routing::get(routes::list_models))
+        .route(
+            "/v1beta/models/{*rest}",
+            axum::routing::get(routes::get_model).post(routes::gemini_model_action),
+        )
         // Claude Code connection-warming endpoint.
         .route(
             "/api/hello",

@@ -58,6 +58,33 @@ pub enum Command {
     Model(ModelArgs),
     /// Configure Claude Code to use nvproxy as its gateway.
     Claude(ClaudeArgs),
+    /// Configure Antigravity CLI (agy) to use nvproxy as its Gemini gateway.
+    Antigravity(AntigravityArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AntigravityArgs {
+    #[command(subcommand)]
+    pub command: AntigravityCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AntigravityCommand {
+    /// Point Antigravity CLI at the local nvproxy Gemini gateway (settings.json).
+    Configure(AgyConfigure),
+}
+
+#[derive(Debug, Args)]
+pub struct AgyConfigure {
+    /// The gateway base URL (server root, no /v1beta).
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// Explicit settings.json path (default: ~/.gemini/antigravity-cli/settings.json).
+    #[arg(long)]
+    pub settings_path: Option<PathBuf>,
+    /// Do not write; preview the changes only.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -321,6 +348,13 @@ pub async fn run_with_command(command: Command, cli: &Cli) -> i32 {
             }
         },
         Command::Claude(a) => match run_claude(a, &cli.json_config) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        Command::Antigravity(a) => match run_antigravity(a, &cli.json_config) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1200,6 +1234,106 @@ fn run_claude_configure(args: ClConfigure, json_path: &Option<PathBuf>) -> Resul
     println!("  claude --debug");
     println!("  then inside Claude Code: /status and /model");
     println!("The base URL should point at nvproxy and your NVIDIA-backed alias should appear.");
+    Ok(())
+}
+
+/// `nvproxy antigravity` — configure Antigravity CLI (agy) for the gateway.
+fn run_antigravity(args: AntigravityArgs, json_path: &Option<PathBuf>) -> Result<(), Error> {
+    match args.command {
+        AntigravityCommand::Configure(a) => run_antigravity_configure(a, json_path),
+    }
+}
+
+fn run_antigravity_configure(args: AgyConfigure, json_path: &Option<PathBuf>) -> Result<(), Error> {
+    let json = load_or_empty(json_path.as_deref())?;
+
+    // Determine the base URL: explicit flag, else derive from the server config.
+    let base_url = match &args.base_url {
+        Some(u) if !u.trim().is_empty() => normalize_base_url(u.trim())?,
+        _ => {
+            let cfg = crate::config::load_unvalidated(None)?;
+            let host = if cfg.is_loopback() {
+                "127.0.0.1".to_string()
+            } else {
+                cfg.server.host.clone()
+            };
+            format!("http://{host}:{}", cfg.server.port)
+        }
+    };
+
+    // The proxy key the user must put in GEMINI_API_KEY (the LOCAL proxy key,
+    // never the NVIDIA key). Resolved for display only; never written to the
+    // settings file.
+    let proxy_key_hint = json
+        .settings
+        .proxy_api_key
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .map(|_| "the configured nvproxy proxy key".to_string())
+        .unwrap_or_else(|| {
+            "your nvproxy proxy key (set one with 'nvproxy config set-proxy-key')".to_string()
+        });
+
+    println!();
+    println!("Antigravity CLI (agy) gateway configuration:");
+    println!("  settings file will set:  modelProvider = \"gemini\"");
+    println!();
+    println!("Antigravity reads its credential and endpoint from ENVIRONMENT VARIABLES,");
+    println!("not from settings.json. Set these in your shell before running `agy`:");
+    println!();
+    println!("  Bash/Zsh:");
+    println!("    export GEMINI_API_KEY=\"<{}>\"", proxy_key_hint);
+    println!("    export GOOGLE_GEMINI_BASE_URL=\"{}\"", base_url);
+    println!();
+    println!("  PowerShell:");
+    println!("    $env:GEMINI_API_KEY = \"<{}>\"", proxy_key_hint);
+    println!("    $env:GOOGLE_GEMINI_BASE_URL = \"{}\"", base_url);
+    println!();
+    println!("GEMINI_API_KEY must be the LOCAL nvproxy proxy key, never the NVIDIA API key.");
+    println!("nvproxy injects the real NVIDIA credential on egress.");
+    println!();
+    println!("Note: this configures the Antigravity CLI (`agy`). The Antigravity desktop");
+    println!("application does not support a custom Gemini endpoint URL;");
+    println!("GOOGLE_GEMINI_BASE_URL does not redirect the desktop app.");
+
+    if args.dry_run {
+        println!();
+        println!("dry-run: no changes written.");
+        return Ok(());
+    }
+
+    let confirm = prompt_line(
+        "Write modelProvider=gemini to the settings file? [y/N] ",
+        "n",
+    )?;
+    if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+        println!("aborted; no changes written.");
+        return Ok(());
+    }
+
+    let (update, path) = crate::storage::antigravity_settings::apply_gateway_settings(
+        args.settings_path.as_deref(),
+    )?;
+
+    println!();
+    println!("settings written to {}", path.display());
+    if update.will_backup {
+        println!("(a timestamped backup was created next to it)");
+    }
+    if update.model_provider_set {
+        println!("modelProvider set to \"gemini\"");
+    } else {
+        println!("modelProvider was already \"gemini\" (unchanged)");
+    }
+
+    println!();
+    println!("Verify:");
+    println!(
+        "  curl -sS {}/v1beta/models -H \"x-goog-api-key: $GEMINI_API_KEY\"",
+        base_url
+    );
+    println!("  agy");
+    println!("Then use Antigravity's model selection to pick a discovered model.");
     Ok(())
 }
 

@@ -26,8 +26,11 @@ pub async fn require_auth(State(state): State<AppState>, request: Request, next:
         Ok(()) => next.run(request).await,
         Err(err) => {
             // Return the error in the format expected by the client protocol:
-            // Anthropic-format for Anthropic routes, OpenAI-format otherwise.
-            if is_anthropic_path(&path) {
+            // Gemini-format for Gemini routes, Anthropic-format for Anthropic
+            // routes, OpenAI-format otherwise.
+            if is_gemini_path(&path) {
+                gemini_error_response(err)
+            } else if is_anthropic_path(&path) {
                 anthropic_error_response(err)
             } else {
                 err.into_response()
@@ -41,11 +44,24 @@ fn is_anthropic_path(path: &str) -> bool {
     path == "/v1/messages" || path.starts_with("/v1/messages/")
 }
 
+/// Whether a path belongs to the Google Gemini API.
+fn is_gemini_path(path: &str) -> bool {
+    path.starts_with("/v1beta/")
+}
+
 /// Build an Anthropic-format authentication error response.
 fn anthropic_error_response(err: crate::errors::Error) -> Response {
     use axum::response::IntoResponse;
     let status = err.status();
     let body = axum::Json(err.to_anthropic_error());
+    (status, body).into_response()
+}
+
+/// Build a Gemini-format authentication error response.
+fn gemini_error_response(err: crate::errors::Error) -> Response {
+    use axum::response::IntoResponse;
+    let status = err.status();
+    let body = axum::Json(err.to_gemini_error());
     (status, body).into_response()
 }
 
@@ -56,10 +72,17 @@ fn is_public_path(path: &str) -> bool {
 
 /// Perform the authentication check, returning `Ok(())` on success.
 ///
-/// Accepts either an `Authorization: Bearer <key>` header or an `x-api-key:
-/// <key>` header (both are used by Claude Code gateways). If both are present
-/// they must agree; conflicting credentials are rejected. Comparison is
-/// constant-time.
+/// Accepts any of the following client credentials (each maps to the local
+/// proxy key, never the NVIDIA key):
+/// - `Authorization: Bearer <key>` (OpenAI / generic).
+/// - `x-api-key: <key>` (Anthropic / Claude Code).
+/// - `x-goog-api-key: <key>` (Google Gemini).
+/// - `?key=<key>` query parameter (legacy Gemini; treated as a secret).
+///
+/// If multiple credentials are present they must agree; conflicting credentials
+/// are rejected. Comparison is constant-time. The `key` query parameter is
+/// never logged, never included in request IDs or error messages, and never
+/// persisted.
 pub fn authenticate(state: &AppState, request: &Request) -> Result<(), Error> {
     // If auth is disabled, pass through.
     if !state.config.auth.enabled {
@@ -78,25 +101,65 @@ pub fn authenticate(state: &AppState, request: &Request) -> Result<(), Error> {
         .and_then(|v| v.to_str().ok())
         .and_then(extract_bearer);
 
-    // API key from the x-api-key header.
+    // API key from the x-api-key header (Anthropic).
     let api_key = request
         .headers()
         .get("x-api-key")
         .and_then(|v| v.to_str().ok());
 
-    // If both credentials are supplied, they must agree (reject conflicts).
-    if let (Some(b), Some(k)) = (bearer, api_key) {
-        if !constant_time_eq(b, k) {
-            return Err(Error::Unauthorized);
+    // API key from the x-goog-api-key header (Gemini).
+    let goog_key = request
+        .headers()
+        .get("x-goog-api-key")
+        .and_then(|v| v.to_str().ok());
+
+    // Legacy Gemini `?key=` query parameter. Treated as a secret: it is only
+    // read here for validation and is never logged or persisted.
+    let query_key = request.uri().query().and_then(extract_query_key);
+
+    // Gather all supplied credentials.
+    let mut supplied: Vec<&str> = Vec::new();
+    if let Some(b) = bearer {
+        supplied.push(b);
+    }
+    if let Some(k) = api_key {
+        supplied.push(k);
+    }
+    if let Some(k) = goog_key {
+        supplied.push(k);
+    }
+    if let Some(k) = query_key {
+        supplied.push(k);
+    }
+
+    // If multiple credentials are supplied, they must all agree (reject
+    // conflicts).
+    if let Some(first) = supplied.first() {
+        for other in &supplied[1..] {
+            if !constant_time_eq(first, other) {
+                return Err(Error::Unauthorized);
+            }
         }
     }
 
-    // Validate whichever credential is present.
-    let provided = bearer.or(api_key);
-    match provided {
+    // Validate the supplied credential.
+    match supplied.first() {
         Some(token) if constant_time_eq(token, expected) => Ok(()),
         _ => Err(Error::Unauthorized),
     }
+}
+
+/// Extract the `key` query parameter value (legacy Gemini auth). The value is
+/// a secret and must never be logged.
+fn extract_query_key(query: &str) -> Option<&str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "key" && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// Extract the bearer token from an Authorization header value.
