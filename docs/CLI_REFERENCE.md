@@ -18,9 +18,10 @@ With **no subcommand**, `nvproxy` starts the server.
 
 ```text
 nvproxy init
-nvproxy config {show,path,validate}
+nvproxy config {show,path,validate,set-proxy-key}
 nvproxy provider {list,add,set-key,set-url,remove,enable,disable}
-nvproxy model {list,add,set,remove,default,enable,disable}
+nvproxy model {list,add,set,remove,default,enable,disable,sync,map-anthropic}
+nvproxy claude configure
 ```
 
 ## `nvproxy init`
@@ -208,6 +209,80 @@ Enable or disable a model. Disabling the default clears the default.
 nvproxy model disable fast
 nvproxy model enable fast
 ```
+
+### `model sync`
+
+Refresh the discovered NVIDIA model catalogue and report changes. Shows how
+many models were discovered, how many are new, how many configured models are
+no longer present upstream, and how many mappings exist. Configured mappings
+are never created or removed automatically.
+
+```bash
+nvproxy model sync
+```
+
+```text
+NVIDIA model catalogue refresh: succeeded
+  discovered models:        42
+  new model ids:            3
+  configured models no longer present upstream: 0
+  configured mappings:      2
+```
+
+### `model map-anthropic`
+
+Interactively map a discovered NVIDIA model to an Anthropic model slot
+(Opus/Sonnet/Haiku/custom), persisting an `anthropic_model_id` so Claude Code
+can discover it. The resulting id contains `claude`/`anthropic` so it passes
+Claude Code's gateway discovery filter.
+
+```bash
+# Interactive:
+nvproxy model map-anthropic
+
+# Non-interactive (scriptable):
+nvproxy model map-anthropic --non-interactive \
+  --nvidia-model qwen/qwen4-35b-a3b --slot sonnet
+
+# Preview without writing:
+nvproxy model map-anthropic --non-interactive \
+  --nvidia-model qwen/qwen4-35b-a3b --slot sonnet --dry-run
+```
+
+## `nvproxy claude`
+
+### `claude configure`
+
+Point Claude Code at the local nvproxy gateway by merging the gateway settings
+into Claude Code's `settings.json`. The existing file is read strictly,
+unrelated settings are preserved, a timestamped backup is created before
+modifying, and the write is atomic with owner-only permissions.
+
+```bash
+nvproxy claude configure --base-url http://127.0.0.1:3000 \
+  --override-model claude-sonnet-5-5 --to-alias nvproxy-claude-sonnet
+```
+
+Options:
+
+- `--base-url <URL>` — gateway root (no `/v1`; a trailing `/v1` is stripped).
+  Defaults to the configured server host/port.
+- `--override-model <CLAUDE_ID> --to-alias <ALIAS>` — pin a Claude model slot
+  to an nvproxy Anthropic alias via `modelOverrides`.
+- `--write-auth-token` — write the local proxy key to `env.ANTHROPIC_AUTH_TOKEN`
+  (requires explicit confirmation; warns that the file holds a plaintext
+  credential). Never logged.
+- `--settings-path <PATH>` — explicit settings file (default: resolved Claude
+  config dir, honoring `CLAUDE_CONFIG_DIR`).
+- `--dry-run` — preview the changes without writing.
+
+The written settings merge `env.ANTHROPIC_BASE_URL`,
+`env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, optional
+`env.ANTHROPIC_AUTH_TOKEN`, and `modelOverrides`. Malformed existing JSON is
+never overwritten.
+
+Verify afterwards with `claude --debug`, then `/status` and `/model` inside
+Claude Code.
 
 ## Exit codes
 

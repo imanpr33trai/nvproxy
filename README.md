@@ -217,6 +217,28 @@ claude
 
 Select a configured Anthropic-facing model with `/model` inside Claude Code.
 
+**Dynamic model discovery.** nvproxy fetches the live NVIDIA model list and
+serves it through `GET /v1/models`. Map a discovered NVIDIA model to a Claude
+model slot (Opus/Sonnet/Haiku/custom) and point Claude Code at it:
+
+```bash
+# Refresh the catalogue and see what NVIDIA offers:
+nvproxy model sync
+
+# Interactively map a discovered model to a Claude slot:
+nvproxy model map-anthropic
+
+# Write the gateway config (base URL, discovery, model override) into
+# Claude Code's settings.json (backs up the existing file first):
+nvproxy claude configure --base-url http://127.0.0.1:3000 \
+  --override-model claude-sonnet-5-5 --to-alias nvproxy-claude-sonnet
+```
+
+Claude Code only retains discovered model ids containing `claude` or
+`anthropic`; nvproxy's Anthropic listing enforces this so your mappings always
+pass its filter. NVIDIA models are never mislabeled as genuine Claude models —
+the display name identifies them as NVIDIA-backed.
+
 **Reasoning models are supported.** NVIDIA reasoning models (which return
 `reasoning_content`) have their reasoning translated into Anthropic `thinking`
 blocks, so Claude Code sees the model's thinking before its answer. Control this
@@ -225,7 +247,8 @@ or `omit_with_warning`) and per-model overrides in the JSON registry.
 
 See [docs/ANTHROPIC_COMPATIBILITY_V2.md](docs/ANTHROPIC_COMPATIBILITY_V2.md) for
 the reasoning/thinking translation, streaming state machine, and full feature
-set, and [docs/ANTHROPIC_COMPATIBILITY.md](docs/ANTHROPIC_COMPATIBILITY.md) for
+set, [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for the full command set,
+and [docs/ANTHROPIC_COMPATIBILITY.md](docs/ANTHROPIC_COMPATIBILITY.md) for
 the baseline Messages API behavior.
 
 The exact variable names depend on the agent; the key idea is that the agent's
@@ -241,7 +264,7 @@ NVIDIA key).
 | GET | `/v1/models` | Model listing (OpenAI or Anthropic format) |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat proxy |
 | POST | `/v1/messages` | Anthropic Messages API (Claude Code) |
-| POST | `/v1/messages/count_tokens` | Anthropic token counting (unavailable) |
+| POST | `/v1/messages/count_tokens` | Anthropic token counting (labeled estimate) |
 | GET/HEAD | `/api/hello` | Claude Code connection warming |
 | GET | `/metrics` | Lightweight operational metrics |
 
@@ -320,6 +343,7 @@ See [docs/RELEASES.md](docs/RELEASES.md) and
 - [CLI Reference](docs/CLI_REFERENCE.md) — all management commands.
 - [API Compatibility](docs/API_COMPATIBILITY.md) — supported protocols and fields.
 - [Anthropic / Claude Code Compatibility](docs/ANTHROPIC_COMPATIBILITY.md) — Messages API, streaming, tool use.
+- [Model Discovery & Tokens](docs/MODEL_DISCOVERY_AND_TOKENS.md) — dynamic NVIDIA discovery, Claude mapping, token counting.
 - [Security](docs/SECURITY.md) — authentication and credential isolation.
 - [Benchmarks](docs/BENCHMARKS.md) — measured memory and throughput.
 - [Releases](docs/RELEASES.md) — versioning and release process.

@@ -11,7 +11,8 @@ tool-call support, streaming behavior, and known limitations.
 | Anthropic Messages | `POST /v1/messages` | **Implemented (V2)** | Yes | Yes | Yes |
 | Anthropic reasoning → thinking | `POST /v1/messages` | **Implemented (V2)** | Yes | Yes | — |
 | Anthropic model discovery | `GET /v1/models` | **New compatibility** | — | — | — |
-| Anthropic token counting | `POST /v1/messages/count_tokens` | Optional/unavailable | — | — | — |
+| Dynamic NVIDIA model discovery | `GET /v1/models` | **Implemented** | — | — | — |
+| Anthropic token counting | `POST /v1/messages/count_tokens` | **Implemented (estimate)** | — | — | — |
 | Claude Code connection warming | `GET/HEAD /api/hello` | **New** | — | — | — |
 | OpenAI Responses | `POST /v1/responses` | Existing status retained (not implemented) | — | — | — |
 
@@ -38,7 +39,7 @@ feature set, translation tables, and limitations.
 | GET | `/v1/models` | Yes | Model listing (OpenAI or Anthropic format). |
 | POST | `/v1/chat/completions` | Yes | OpenAI-compatible chat proxy. |
 | POST | `/v1/messages` | Yes | Anthropic Messages API (Claude Code). |
-| POST | `/v1/messages/count_tokens` | Yes | Anthropic token counting (unavailable). |
+| POST | `/v1/messages/count_tokens` | Yes | Anthropic token counting (labeled estimate). |
 | GET/HEAD | `/api/hello` | No | Claude Code connection warming. |
 | GET | `/metrics` | No | Operational metrics. |
 

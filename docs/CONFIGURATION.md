@@ -67,8 +67,32 @@ nvproxy --print-config
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `default` | string | (none) | Default upstream model when a request omits `model`. |
-| `strict` | bool | `false` | Reject requests whose model is not a known alias/default. |
+| `strict` | bool | `false` | Reject requests whose model is not a known alias/default/discovered model. |
 | `aliases` | table | (empty) | Alias → upstream model id mapping. |
+
+### `[models.discovery]`
+
+Dynamic NVIDIA model discovery. When enabled, nvproxy fetches the upstream
+`GET /models` list, caches it with a TTL, and includes it in `GET /v1/models`
+and strict-mode model validation. The cache is refreshed lazily on access (no
+background task); concurrent requests share a single upstream refresh, and a
+failed refresh retains the last good catalogue.
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | Fetch and serve the live NVIDIA model list. |
+| `ttl_secs` | integer | `600` | How long a cache entry stays fresh, in seconds. |
+| `timeout_ms` | integer | `10000` | Timeout for a single upstream fetch, in ms. |
+
+```toml
+[models.discovery]
+enabled = true
+ttl_secs = 600
+timeout_ms = 10000
+```
+
+The discovery fetch uses a dedicated HTTP client with redirects disabled so the
+provider credential is never forwarded across a redirect.
 
 ### `[logging]`
 
@@ -96,7 +120,9 @@ nvproxy automatically reads its API keys from the process environment. You do
 | `NVPROXY_AUTH_ENABLED` | `auth.enabled` | Enable/disable auth. |
 | `NVPROXY_MAX_CONCURRENT_REQUESTS` | `server.max_concurrent_requests` | Concurrency limit. |
 | `NVPROXY_MAX_REQUEST_BODY_BYTES` | `server.max_request_body_bytes` | Body limit. |
-| `NVPROXY_LOG_LEVEL` | `logging.level` | Log level. |
+| `NVPROXY_LOG_LEVEL` | `logging.level` | Log level |
+| `NVPROXY_MODEL_DISCOVERY_ENABLED` | `models.discovery.enabled` | Enable/disable dynamic model discovery. |
+| `NVPROXY_MODEL_DISCOVERY_TTL_SECS` | `models.discovery.ttl_secs` | Model cache TTL in seconds. |
 
 ### Where the keys come from (precedence)
 
