@@ -163,6 +163,29 @@ pub enum ModelCommand {
     Enable(NameArg),
     /// Disable a model.
     Disable(NameArg),
+    /// Refresh the discovered NVIDIA model catalogue and report changes.
+    Sync,
+    /// Interactively map a discovered NVIDIA model to an Anthropic model slot.
+    MapAnthropic(MapAnthropic),
+}
+
+#[derive(Debug, Args)]
+pub struct MapAnthropic {
+    /// Skip the interactive prompts (requires --nvidia-model and --slot).
+    #[arg(long)]
+    pub non_interactive: bool,
+    /// The upstream NVIDIA model id to map (skips the selection prompt).
+    #[arg(long)]
+    pub nvidia_model: Option<String>,
+    /// The Anthropic slot to replace: opus, sonnet, haiku, or custom.
+    #[arg(long)]
+    pub slot: Option<String>,
+    /// Custom Anthropic model id (used when --slot custom).
+    #[arg(long)]
+    pub anthropic_model_id: Option<String>,
+    /// Do not write to disk (preview only).
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -230,7 +253,7 @@ fn persist(cfg: &JsonConfig, path: Option<&std::path::Path>) -> Result<PathBuf, 
 ///
 /// This is the entry point used by `main` for non-server invocations. The
 /// server case (`command: None`) is handled by `main` directly.
-pub fn run_with_command(command: Command, cli: &Cli) -> i32 {
+pub async fn run_with_command(command: Command, cli: &Cli) -> i32 {
     match command {
         Command::Init => match run_init(&cli.json_config) {
             Ok(()) => 0,
@@ -253,7 +276,7 @@ pub fn run_with_command(command: Command, cli: &Cli) -> i32 {
                 1
             }
         },
-        Command::Model(a) => match run_model(a, &cli.json_config) {
+        Command::Model(a) => match run_model(a, &cli.json_config).await {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -469,7 +492,7 @@ fn set_provider_enabled(path: &Option<PathBuf>, name: &str, enabled: bool) -> Re
 // model
 // ---------------------------------------------------------------------------
 
-fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
+async fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
     match args.command {
         ModelCommand::List => {
             let cfg = load_or_empty(path.as_deref())?;
@@ -612,6 +635,8 @@ fn run_model(args: ModelArgs, path: &Option<PathBuf>) -> Result<(), Error> {
         }
         ModelCommand::Enable(a) => set_model_enabled(path, &a.name, true),
         ModelCommand::Disable(a) => set_model_enabled(path, &a.name, false),
+        ModelCommand::Sync => run_model_sync(path).await,
+        ModelCommand::MapAnthropic(a) => run_map_anthropic(a, path).await,
     }
 }
 
@@ -633,6 +658,338 @@ fn set_model_enabled(path: &Option<PathBuf>, name: &str, enabled: bool) -> Resul
         if enabled { "enabled" } else { "disabled" },
         p.display()
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// model sync / anthropic mapping
+// ---------------------------------------------------------------------------
+
+/// Build a runtime [`Config`] from the persistent JSON config so the CLI can
+/// reuse the server's discovery fetch (base URL + credential resolution).
+///
+/// Environment overrides are applied by the loader, so an `NVIDIA_API_KEY` in
+/// the environment is honored. Returns an error if no usable provider/key.
+fn build_runtime_config(path: &Option<PathBuf>) -> Result<crate::config::Config, Error> {
+    let json = load_or_empty(path.as_deref())?;
+    // Load without validating: the CLI discovery fetch only needs the provider
+    // base URL and credential, not a fully valid server configuration (e.g. a
+    // proxy API key is irrelevant here and would otherwise block the command).
+    // `load_unvalidated` applies env overrides and resolves secrets from env.
+    let mut cfg = crate::config::load_unvalidated(None)?;
+    crate::config::apply_json(&mut cfg, &json)?;
+    crate::config::reapply_env_overrides(&mut cfg);
+    // Mark the provider configured if a key resolved from env or JSON.
+    cfg.provider.nvidia.configured = cfg.provider.nvidia.api_key.is_some();
+    Ok(cfg)
+}
+
+/// Fetch the discovered NVIDIA model list using the configured provider.
+///
+/// Returns the model ids (sorted). Errors if the provider is not configured or
+/// the fetch fails. Never prints the credential.
+async fn fetch_discovered_models(
+    cfg: &crate::config::Config,
+) -> Result<Vec<crate::providers::nvidia::catalog::DiscoveredModel>, Error> {
+    if cfg.provider.nvidia.api_key.is_none() {
+        return Err(Error::BadRequest(
+            "no NVIDIA API key configured; set it with 'nvproxy provider set-key nvidia' \
+             or the NVIDIA_API_KEY environment variable"
+                .into(),
+        ));
+    }
+    let catalog = crate::providers::nvidia::catalog::ModelCatalog::from_config(cfg);
+    let snap = catalog.refresh().await;
+    if snap.is_empty() {
+        return Err(Error::BadRequest(
+            "failed to fetch the NVIDIA model list (provider unreachable or not configured)"
+                .into(),
+        ));
+    }
+    Ok(snap.models.values().cloned().collect())
+}
+
+/// `nvproxy model sync` — refresh the catalogue and report changes.
+async fn run_model_sync(path: &Option<PathBuf>) -> Result<(), Error> {
+    {
+        let cfg = build_runtime_config(path)?;
+        let result = fetch_discovered_models(&cfg).await;
+
+        let json = load_or_empty(path.as_deref())?;
+        let configured_count = json.models.len();
+
+        match result {
+            Ok(models) => {
+                let discovered_ids: std::collections::BTreeSet<String> =
+                    models.iter().map(|m| m.id.clone()).collect();
+                let known_ids: std::collections::BTreeSet<String> =
+                    json.models.values().map(|m| m.model_id.clone()).collect();
+
+                let new_ids: Vec<_> = discovered_ids.difference(&known_ids).collect();
+                let missing_ids: Vec<_> = known_ids.difference(&discovered_ids).collect();
+
+                println!("NVIDIA model catalogue refresh: succeeded");
+                println!("  discovered models:        {}", models.len());
+                println!("  new model ids:            {}", new_ids.len());
+                println!(
+                    "  configured models no longer present upstream: {}",
+                    missing_ids.len()
+                );
+                println!("  configured mappings:      {}", configured_count);
+                if !new_ids.is_empty() {
+                    println!();
+                    println!("New models available (first 20):");
+                    for id in new_ids.iter().take(20) {
+                        println!("  + {id}");
+                    }
+                    if new_ids.len() > 20 {
+                        println!("  … and {} more", new_ids.len() - 20);
+                    }
+                }
+                if !missing_ids.is_empty() {
+                    println!();
+                    println!("Configured models not seen upstream (kept, not removed):");
+                    for id in missing_ids.iter().take(20) {
+                        println!("  - {id}");
+                    }
+                }
+                println!();
+                println!("Mappings are never created or removed automatically.");
+                println!("Use 'nvproxy model map-anthropic' to map a model to a Claude slot.");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("NVIDIA model catalogue refresh: failed");
+                eprintln!("  {e}");
+                eprintln!("  configured mappings: {}", configured_count);
+                eprintln!("Existing configuration is unchanged.");
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The known Anthropic model slots a user can map to.
+const ANTHROPIC_SLOTS: [(&str, &str); 3] = [
+    ("opus", "Claude Opus"),
+    ("sonnet", "Claude Sonnet"),
+    ("haiku", "Claude Haiku"),
+];
+
+/// `nvproxy model map-anthropic` — map a discovered NVIDIA model to an
+/// Anthropic model slot, persisting an `anthropic_model_id` mapping.
+async fn run_map_anthropic(args: MapAnthropic, path: &Option<PathBuf>) -> Result<(), Error> {
+    {
+        let cfg = build_runtime_config(path)?;
+        let models = fetch_discovered_models(&cfg).await?;
+        let mut json = load_or_empty(path.as_deref())?;
+
+        // 1. Select the NVIDIA model.
+        let nvidia_model = match &args.nvidia_model {
+            Some(m) if !m.trim().is_empty() => {
+                // Validate it was discovered (warn but allow if not).
+                let target = m.trim();
+                if !models.iter().any(|d| d.id == target) {
+                    eprintln!(
+                        "warning: '{target}' was not found in the discovered list; using it anyway"
+                    );
+                }
+                target.to_string()
+            }
+            _ => {
+                println!("NVProxy — Anthropic Model Mapping");
+                println!();
+                println!("Discovered NVIDIA models:");
+                println!();
+                for (i, m) in models.iter().enumerate() {
+                    println!("[{}] {}", i + 1, m.id);
+                }
+                println!();
+                let selection = prompt_line("Select the NVIDIA model: ", "")?;
+                let idx: usize = selection
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::BadRequest("invalid selection".into()))?;
+                if idx == 0 || idx > models.len() {
+                    return Err(Error::BadRequest("selection out of range".into()));
+                }
+                models[idx - 1].id.clone()
+            }
+        };
+
+        // 2. Select the Anthropic slot.
+        let (slot_key, anthropic_id, display_name) = match &args.slot {
+            Some(s) => resolve_slot(s.trim(), args.anthropic_model_id.as_deref())?,
+            None => {
+                println!();
+                println!("Which Anthropic model should this replace?");
+                println!();
+                for (i, (_key, label)) in ANTHROPIC_SLOTS.iter().enumerate() {
+                    println!("[{}] {label}", i + 1);
+                }
+                println!("[{}] Custom Anthropic model ID", ANTHROPIC_SLOTS.len() + 1);
+                println!();
+                let selection = prompt_line("Select model slot: ", "")?;
+                let idx: usize = selection
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::BadRequest("invalid selection".into()))?;
+                if idx == 0 || idx > ANTHROPIC_SLOTS.len() + 1 {
+                    return Err(Error::BadRequest("selection out of range".into()));
+                }
+                if idx <= ANTHROPIC_SLOTS.len() {
+                    let (key, label) = ANTHROPIC_SLOTS[idx - 1];
+                    let aid = default_anthropic_id_for_slot(key);
+                    (key.to_string(), aid, label.to_string())
+                } else {
+                    let custom = prompt_line("Custom Anthropic model id: ", "")?;
+                    if custom.trim().is_empty() {
+                        return Err(Error::BadRequest("custom model id must not be empty".into()));
+                    }
+                    ("custom".to_string(), custom.trim().to_string(), custom.trim().to_string())
+                }
+            }
+        };
+
+        // 3. Derive a stable registry alias and display name.
+        let slug = model_id_to_slug(&nvidia_model);
+        let registry_alias = format!("{slug}-{}", short_slot(&slot_key));
+        let display = format!("NVProxy {} ({nvidia_model})", slot_label(&slot_key));
+
+        println!();
+        println!("Selected NVIDIA model:");
+        println!("  {nvidia_model}");
+        println!();
+        println!("Selected Anthropic model:");
+        println!("  {display_name} ({anthropic_id})");
+        println!();
+        println!("NVProxy registry alias:");
+        println!("  {registry_alias}");
+        println!();
+
+        // 4. Confirm and persist.
+        if args.dry_run {
+            println!("dry-run: no changes written.");
+            return Ok(());
+        }
+        let confirm = prompt_line("Save mapping? [y/N] ", "n")?;
+        if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+            println!("aborted; no changes written.");
+            return Ok(());
+        }
+
+        upsert_anthropic_mapping(&mut json, &registry_alias, &nvidia_model, &anthropic_id, &display)?;
+        let p = persist(&json, path.as_deref())?;
+        println!("mapping saved -> {}", p.display());
+        println!();
+        println!("Claude Code can now discover '{anthropic_id}'.");
+        Ok(())
+    }
+}
+
+/// Resolve a slot key ("opus"/"sonnet"/"haiku"/"custom") to (slot, anthropic_id, display).
+fn resolve_slot(slot: &str, custom_id: Option<&str>) -> Result<(String, String, String), Error> {
+    match slot.to_ascii_lowercase().as_str() {
+        "opus" | "sonnet" | "haiku" => {
+            let aid = default_anthropic_id_for_slot(slot);
+            Ok((slot.to_string(), aid, slot_label(slot).to_string()))
+        }
+        "custom" => {
+            let cid = custom_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    Error::BadRequest("--anthropic-model-id is required for --slot custom".to_string())
+                })?;
+            Ok(("custom".to_string(), cid.trim().to_string(), cid.trim().to_string()))
+        }
+        other => Err(Error::BadRequest(format!(
+            "unknown slot '{other}' (expected opus, sonnet, haiku, or custom)"
+        ))),
+    }
+}
+
+/// The default Anthropic-facing id for a standard slot.
+fn default_anthropic_id_for_slot(slot: &str) -> String {
+    format!("nvproxy-claude-{slot}")
+}
+
+/// A human label for a slot key.
+fn slot_label(slot: &str) -> &'static str {
+    match slot {
+        "opus" => "Opus",
+        "sonnet" => "Sonnet",
+        "haiku" => "Haiku",
+        _ => "Custom",
+    }
+}
+
+/// A short registry-friendly slot token.
+fn short_slot(slot: &str) -> &'static str {
+    match slot {
+        "opus" => "opus",
+        "sonnet" => "sonnet",
+        "haiku" => "haiku",
+        _ => "custom",
+    }
+}
+
+/// Convert a model id to a registry-friendly slug (lowercase, non-alnum → '-').
+fn model_id_to_slug(model_id: &str) -> String {
+    model_id
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+/// Insert or update a model entry carrying an Anthropic mapping.
+fn upsert_anthropic_mapping(
+    json: &mut JsonConfig,
+    alias: &str,
+    nvidia_model: &str,
+    anthropic_id: &str,
+    display: &str,
+) -> Result<(), Error> {
+    // Determine the provider: the default provider, else the sole provider.
+    let provider = json
+        .settings
+        .default_provider
+        .clone()
+        .or_else(|| {
+            if json.providers.len() == 1 {
+                json.providers.keys().next().cloned()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            Error::BadRequest("no provider configured to map against".to_string())
+        })?;
+
+    // Validate the anthropic id is not already used by a *different* alias.
+    let dup = json.models.iter().any(|(k, m)| {
+        k != alias && m.anthropic_model_id.as_deref() == Some(anthropic_id)
+    });
+    if dup {
+        return Err(Error::BadRequest(format!(
+            "anthropic_model_id '{anthropic_id}' is already used by another model"
+        )));
+    }
+
+    let entry = json
+        .models
+        .entry(alias.to_string())
+        .or_insert_with(|| ModelEntry::new(provider.clone(), nvidia_model));
+    entry.provider = provider;
+    entry.model_id = nvidia_model.to_string();
+    entry.enabled = true;
+    entry.description = format!("NVIDIA model mapped to {display}");
+    entry.anthropic_model_id = Some(anthropic_id.to_string());
+    entry.anthropic_display_name = Some(display.to_string());
+
+    json.validate()?;
     Ok(())
 }
 

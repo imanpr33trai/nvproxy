@@ -4,7 +4,7 @@ mod loader;
 mod merge;
 mod validation;
 
-pub use loader::from_toml;
+pub use loader::{from_toml, load_unvalidated};
 pub use merge::{apply_json, apply_proxy_api_key, reapply_env_overrides};
 pub use validation::validate;
 
