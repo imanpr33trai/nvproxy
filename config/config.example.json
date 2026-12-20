@@ -26,6 +26,11 @@
       "parameters": {
         "temperature": 0.2,
         "top_p": 0.9
+      },
+      "anthropic": {
+        "enabled": true,
+        "reasoning_enabled": false,
+        "thinking_mode": "thinking_blocks"
       }
     },
     "fast": {

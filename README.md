@@ -216,8 +216,17 @@ claude
 ```
 
 Select a configured Anthropic-facing model with `/model` inside Claude Code.
-See [docs/ANTHROPIC_COMPATIBILITY.md](docs/ANTHROPIC_COMPATIBILITY.md) for the
-supported feature set and limitations.
+
+**Reasoning models are supported.** NVIDIA reasoning models (which return
+`reasoning_content`) have their reasoning translated into Anthropic `thinking`
+blocks, so Claude Code sees the model's thinking before its answer. Control this
+with `[anthropic] reasoning_mode` (`thinking_blocks` default, `text_fallback`,
+or `omit_with_warning`) and per-model overrides in the JSON registry.
+
+See [docs/ANTHROPIC_COMPATIBILITY_V2.md](docs/ANTHROPIC_COMPATIBILITY_V2.md) for
+the reasoning/thinking translation, streaming state machine, and full feature
+set, and [docs/ANTHROPIC_COMPATIBILITY.md](docs/ANTHROPIC_COMPATIBILITY.md) for
+the baseline Messages API behavior.
 
 The exact variable names depend on the agent; the key idea is that the agent's
 base URL points at `nvproxy` and its API key is the **proxy** key (not the

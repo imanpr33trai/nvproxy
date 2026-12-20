@@ -15,7 +15,7 @@ use futures::Stream;
 use serde_json::Value;
 
 use crate::adapters::anthropic::convert::{
-    anthropic_request_to_openai, openai_response_to_anthropic,
+    anthropic_request_to_openai, openai_response_to_anthropic_with_mode,
 };
 use crate::adapters::anthropic::stream::AnthropicStreamTranslator;
 use crate::errors::Error;
@@ -79,6 +79,16 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
         model_field.clone()
     };
 
+    // Resolve the effective reasoning exposure policy: a per-model override
+    // (keyed by the Anthropic-facing id) wins over the global config.
+    let reasoning_mode = state
+        .config
+        .models
+        .anthropic_routing
+        .get(&client_model)
+        .and_then(|r| r.thinking_mode)
+        .unwrap_or(state.config.anthropic.reasoning_mode);
+
     // Convert the Anthropic request to an OpenAI Chat Completions request.
     let mut openai_body = match anthropic_request_to_openai(&upstream_model, incoming) {
         Ok(b) => b,
@@ -114,6 +124,7 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
             client,
             openai_body,
             client_model,
+            reasoning_mode,
             guard,
             request_id,
             permit,
@@ -125,6 +136,7 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
             client,
             openai_body,
             client_model,
+            reasoning_mode,
             guard,
             request_id,
             permit,
@@ -170,6 +182,7 @@ async fn handle_non_stream(
     client: NvidiaClient<'_>,
     openai_body: Value,
     client_model: String,
+    reasoning_mode: crate::config::ReasoningMode,
     mut guard: RequestGuard,
     request_id: RequestId,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -186,8 +199,24 @@ async fn handle_non_stream(
 
     match result {
         Ok((value, _upstream_headers)) => {
+            // Record (without logging content) whether the upstream returned
+            // reasoning, for safe observability.
+            if let Some(choice) = value
+                .get("choices")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+            {
+                if let Some(message) = choice.get("message") {
+                    if crate::adapters::anthropic::convert::extract_reasoning(message).is_some() {
+                        tracing::debug!(
+                            reasoning_present = true,
+                            "anthropic upstream reasoning present"
+                        );
+                    }
+                }
+            }
             // Convert the OpenAI response to an Anthropic Message.
-            match openai_response_to_anthropic(&value, &client_model) {
+            match openai_response_to_anthropic_with_mode(&value, &client_model, reasoning_mode) {
                 Ok(anthropic_msg) => {
                     let mut response = (StatusCode::OK, axum::Json(anthropic_msg)).into_response();
                     add_request_id(&mut response, &request_id);
@@ -218,6 +247,7 @@ async fn handle_stream(
     client: NvidiaClient<'_>,
     openai_body: Value,
     client_model: String,
+    reasoning_mode: crate::config::ReasoningMode,
     guard: RequestGuard,
     request_id: RequestId,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -236,7 +266,7 @@ async fn handle_stream(
 
     // Generate a unique Anthropic message id for this stream.
     let message_id = format!("msg_nvproxy_{}", request_id.0.replace('-', ""));
-    let translator = AnthropicStreamTranslator::new(message_id, client_model);
+    let translator = AnthropicStreamTranslator::new(message_id, client_model, reasoning_mode);
 
     // Build the finalizing stream that owns the translator, guard, and permit.
     let stream = AnthropicStream::new(response.bytes_stream(), translator, guard, permit);

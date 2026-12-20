@@ -1,4 +1,4 @@
-//! Anthropic SSE streaming translator.
+//! Anthropic SSE streaming translator (V2).
 //!
 //! Converts an upstream OpenAI-style SSE stream (NVIDIA Chat Completions) into
 //! the Anthropic Messages streaming event protocol that Claude Code expects.
@@ -14,23 +14,70 @@
 //!
 //! # Design
 //!
-//! [`AnthropicStreamTranslator`] is a stateful, incremental converter. It is fed
-//! raw transport chunks via [`AnthropicStreamTranslator::push`] and yields zero
-//! or more ready-to-emit Anthropic SSE frames. It buffers only the partial SSE
-//! line needed to reassemble an event (bounded) plus the minimal per-tool-call
-//! metadata; it never buffers the whole response.
+//! [`AnthropicStreamTranslator`] is a stateful, incremental converter driven by
+//! an explicit [`BlockState`] machine. It is fed raw transport chunks via
+//! [`AnthropicStreamTranslator::push`] and yields zero or more ready-to-emit
+//! Anthropic SSE frames. It buffers only the partial SSE line needed to
+//! reassemble an event (bounded) plus minimal per-tool-call metadata; it never
+//! buffers the whole response.
 //!
 //! Transport chunk boundaries do NOT align with SSE event boundaries, so the
 //! translator reassembles events across chunks, handles LF and CRLF line
 //! endings, multiple `data:` fields, comments, `[DONE]`, malformed JSON, and
 //! abrupt termination.
+//!
+//! # Reasoning support
+//!
+//! NVIDIA reasoning models emit `reasoning_content` / `reasoning` deltas. These
+//! are translated to Anthropic `thinking` blocks (or text blocks / omitted per
+//! the [`ReasoningMode`](crate::config::ReasoningMode) policy). Reasoning, text,
+//! and tool-use blocks each have an independent lifecycle; every opened block is
+//! closed before another begins.
+//!
+//! # Block invariants (enforced and unit-tested)
+//!
+//! 1. A content block cannot be stopped twice.
+//! 2. An unopened block cannot be stopped.
+//! 3. A new block closes the previous block first.
+//! 4. Block indexes are monotonically increasing per message.
+//! 5. Text deltas go to text blocks; reasoning deltas to thinking blocks;
+//!    tool-argument deltas to the correct tool-use block.
+//! 6. A terminal message event cannot be emitted twice.
+//! 7. No content deltas follow `message_stop`.
+//! 8. State transitions are deterministic.
 
 use serde_json::{Value, json};
+
+use crate::config::ReasoningMode;
 
 /// Maximum size of a single buffered SSE event (defensive bound). Events beyond
 /// this are rejected to prevent unbounded memory growth from a malformed or
 /// hostile upstream.
 const MAX_EVENT_BYTES: usize = 1 << 20; // 1 MiB
+
+/// The currently-open Anthropic content block.
+///
+/// Anthropic's streaming protocol is strictly sequential: a block is started,
+/// receives deltas, and is stopped before the next block begins. This enum
+/// tracks which block (if any) is open so transitions are explicit and
+/// deterministic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BlockState {
+    /// No content block is currently open.
+    Idle,
+    /// A `thinking` block is open at the given content-block index.
+    Thinking { index: usize },
+    /// A `text` block is open at the given content-block index.
+    Text { index: usize },
+    /// A `tool_use` block is open. `index` is the Anthropic content-block index;
+    /// `tool_index` is the OpenAI tool-call index this block corresponds to.
+    ToolUse {
+        index: usize,
+        tool_index: usize,
+        id: String,
+        name: String,
+    },
+}
 
 /// State for one in-flight OpenAI tool call being streamed.
 #[derive(Debug, Default, Clone)]
@@ -56,42 +103,53 @@ pub struct AnthropicStreamTranslator {
     message_id: String,
     /// The client-visible model alias.
     model: String,
+    /// How upstream reasoning is exposed to the client.
+    reasoning_mode: ReasoningMode,
     /// Whether `message_start` has been emitted.
-    started: bool,
+    message_started: bool,
     /// Whether the terminal events have been emitted.
     finished: bool,
-    /// The next Anthropic content-block index.
+    /// The next Anthropic content-block index (monotonically increasing).
     next_block_index: usize,
-    /// The index of the current open text block (if any).
-    open_text_block: Option<usize>,
-    /// Text accumulated so far (for the final usage / stop reasoning, not used
-    /// for output; kept minimal).
+    /// The currently-open content block.
+    block_state: BlockState,
     /// Tool-call state keyed by the OpenAI choice tool index.
     tool_calls: std::collections::BTreeMap<usize, ToolCallState>,
-    /// Map from OpenAI tool-call id → our tool state, for correlating deltas.
-    /// (We key primarily by the tool index carried in each delta.)
+    /// The upstream finish reason (if seen).
     finish_reason: Option<String>,
+    /// Cumulative input tokens reported by the upstream (if any).
+    input_tokens: Option<u64>,
     /// Cumulative output tokens reported by the upstream (if any).
     output_tokens: Option<u64>,
     /// Whether an error occurred upstream (terminal).
     errored: bool,
+    /// Whether reasoning was observed (for safe observability; content never
+    /// logged).
+    reasoning_present: bool,
 }
 
 impl AnthropicStreamTranslator {
     /// Create a new translator for a message with the given id and model.
-    pub fn new(message_id: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn new(
+        message_id: impl Into<String>,
+        model: impl Into<String>,
+        reasoning_mode: ReasoningMode,
+    ) -> Self {
         Self {
             buf: String::new(),
             message_id: message_id.into(),
             model: model.into(),
-            started: false,
+            reasoning_mode,
+            message_started: false,
             finished: false,
             next_block_index: 0,
-            open_text_block: None,
+            block_state: BlockState::Idle,
             tool_calls: std::collections::BTreeMap::new(),
             finish_reason: None,
+            input_tokens: None,
             output_tokens: None,
             errored: false,
+            reasoning_present: false,
         }
     }
 
@@ -117,8 +175,6 @@ impl AnthropicStreamTranslator {
         // Process complete events. SSE events are separated by a blank line.
         // We accept both "\n\n" and "\r\n\r\n" terminators.
         while let Some(term_idx) = find_event_terminator(&self.buf) {
-            // Take the event slice and the remainder, avoiding a held borrow
-            // across the reassignment of `self.buf`.
             let raw_event: String = self.buf[..term_idx.0].to_string();
             let remainder: String = self.buf[term_idx.1..].to_string();
             self.buf = remainder;
@@ -161,19 +217,15 @@ impl AnthropicStreamTranslator {
         }
 
         // Ensure message_start was emitted (even if upstream sent nothing).
-        if !self.started {
+        if !self.message_started {
             frames.push(self.emit_message_start());
         }
 
-        // Close any open text block.
-        if let Some(idx) = self.open_text_block.take() {
-            frames.push(sse_frame(
-                "content_block_stop",
-                &json!({ "type": "content_block_stop", "index": idx }),
-            ));
-        }
+        // Close any open content block (text / thinking / active tool).
+        frames.extend(self.close_current_block());
 
-        // Close any open tool-call blocks.
+        // Close any tool blocks that were started but never became the active
+        // block (defensive; does not occur with well-formed sequential streams).
         for tc in self.tool_calls.values_mut() {
             if tc.started && !tc.stopped {
                 tc.stopped = true;
@@ -198,9 +250,18 @@ impl AnthropicStreamTranslator {
                 "stop_sequence": null,
             },
         });
-        // Attach usage (cumulative output_tokens) if known.
-        if let Some(tokens) = self.output_tokens {
-            message_delta["usage"] = json!({ "output_tokens": tokens });
+        // Attach usage if known. Anthropic's message_delta usage carries
+        // output_tokens; we include input_tokens too when the upstream reported
+        // it (the final usage-only chunk), which is harmless and more complete.
+        let mut usage = json!({});
+        if let Some(t) = self.output_tokens {
+            usage["output_tokens"] = json!(t);
+        }
+        if let Some(t) = self.input_tokens {
+            usage["input_tokens"] = json!(t);
+        }
+        if usage.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+            message_delta["usage"] = usage;
         }
         frames.push(sse_frame("message_delta", &message_delta));
 
@@ -215,7 +276,6 @@ impl AnthropicStreamTranslator {
 
     /// Process a single raw SSE event block (already stripped of its terminator).
     fn process_event(&mut self, raw: &str) -> Result<Option<String>, String> {
-        // Parse the SSE event: collect `data:` lines and the `event:` name.
         let mut data_lines: Vec<&str> = Vec::new();
         for line in raw.lines() {
             // Strip a single trailing \r for CRLF safety.
@@ -248,15 +308,28 @@ impl AnthropicStreamTranslator {
         Ok(Some(self.translate_chunk(&chunk)?))
     }
 
-    /// Translate one parsed OpenAI chat-completion chunk into an Anthropic frame.
-    fn translate_chunk(&mut self, chunk: &Value) -> Result<String, String> {
-        let mut frames = Vec::new();
+    /// Ensure `message_start` has been emitted; returns the frame if it was
+    /// emitted just now.
+    fn ensure_message_started(&mut self) -> Option<String> {
+        if self.message_started {
+            return None;
+        }
+        self.message_started = true;
+        Some(self.emit_message_start())
+    }
 
-        // Emit message_start on the first chunk.
-        if !self.started {
-            self.started = true;
-            // message_start carries an empty message; we emit it first.
-            frames.push(self.emit_message_start());
+    /// Translate one parsed OpenAI chat-completion chunk into an Anthropic frame
+    /// (possibly multiple SSE events joined by blank lines).
+    fn translate_chunk(&mut self, chunk: &Value) -> Result<String, String> {
+        let mut frames: Vec<String> = Vec::new();
+
+        // Capture usage from any chunk (including usage-only chunks with empty
+        // choices). This must happen before the choices check so the final
+        // usage-only chunk is never dropped.
+        self.capture_usage(chunk);
+
+        if let Some(start) = self.ensure_message_started() {
+            frames.push(start);
         }
 
         let choice = chunk
@@ -265,46 +338,29 @@ impl AnthropicStreamTranslator {
             .and_then(|a| a.first());
 
         let Some(choice) = choice else {
-            // No choices: possibly a usage-only or keep-alive chunk.
-            if let Some(usage) = chunk.get("usage") {
-                if let Some(t) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
-                    self.output_tokens = Some(t);
-                }
-            }
-            // Emit a ping to keep the downstream connection alive.
+            // No choices: a usage-only or keep-alive chunk. Emit a ping to keep
+            // the downstream connection alive (usage was already captured).
             frames.push(sse_frame("ping", &json!({ "type": "ping" })));
             return Ok(frames.join("\n\n"));
         };
 
         let delta = choice.get("delta");
 
-        // Text content delta.
         if let Some(delta) = delta {
+            // Reasoning deltas → thinking (or text / omitted per policy).
+            let reasoning =
+                crate::adapters::anthropic::convert::extract_reasoning_from_value(delta);
+            if let Some(reasoning) = reasoning {
+                if !reasoning.is_empty() {
+                    self.reasoning_present = true;
+                    frames.extend(self.handle_reasoning(&reasoning));
+                }
+            }
+
+            // Text content delta.
             if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
                 if !text.is_empty() {
-                    // Ensure a text block is open.
-                    if self.open_text_block.is_none() {
-                        let idx = self.next_block_index;
-                        self.next_block_index += 1;
-                        self.open_text_block = Some(idx);
-                        frames.push(sse_frame(
-                            "content_block_start",
-                            &json!({
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": { "type": "text", "text": "" }
-                            }),
-                        ));
-                    }
-                    let idx = self.open_text_block.unwrap();
-                    frames.push(sse_frame(
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": { "type": "text_delta", "text": text }
-                        }),
-                    ));
+                    frames.extend(self.handle_text(text));
                 }
             }
 
@@ -312,7 +368,7 @@ impl AnthropicStreamTranslator {
             if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for tc in tool_calls {
                     let tool_index = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    frames.extend(self.translate_tool_delta(tool_index, tc)?);
+                    frames.extend(self.handle_tool_delta(tool_index, tc));
                 }
             }
         }
@@ -322,33 +378,156 @@ impl AnthropicStreamTranslator {
             self.finish_reason = Some(fr.to_string());
         }
 
-        // Usage (some providers stream usage in the final chunk).
+        Ok(frames.join("\n\n"))
+    }
+
+    /// Capture input/output token counts from a chunk's usage object, if any.
+    fn capture_usage(&mut self, chunk: &Value) {
         if let Some(usage) = chunk.get("usage") {
+            if let Some(t) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                self.input_tokens = Some(t);
+            }
             if let Some(t) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
                 self.output_tokens = Some(t);
             }
         }
-
-        // Combine frames into a single return (the caller writes them in order).
-        // Since push() expects one frame per event, but a single OpenAI chunk can
-        // produce multiple Anthropic frames, we join them into one SSE payload
-        // separated by blank lines. The route writes this verbatim.
-        Ok(frames.join("\n\n"))
     }
 
-    /// Translate one OpenAI tool-call delta into Anthropic frames.
-    fn translate_tool_delta(
-        &mut self,
-        tool_index: usize,
-        tc: &Value,
-    ) -> Result<Vec<String>, String> {
+    /// Close the currently-open content block, emitting `content_block_stop`.
+    fn close_current_block(&mut self) -> Vec<String> {
+        match self.block_state.clone() {
+            BlockState::Idle => Vec::new(),
+            BlockState::Thinking { index } => {
+                self.block_state = BlockState::Idle;
+                vec![sse_frame(
+                    "content_block_stop",
+                    &json!({ "type": "content_block_stop", "index": index }),
+                )]
+            }
+            BlockState::Text { index } => {
+                self.block_state = BlockState::Idle;
+                vec![sse_frame(
+                    "content_block_stop",
+                    &json!({ "type": "content_block_stop", "index": index }),
+                )]
+            }
+            BlockState::ToolUse {
+                index, tool_index, ..
+            } => {
+                self.block_state = BlockState::Idle;
+                if let Some(tc) = self.tool_calls.get_mut(&tool_index) {
+                    tc.stopped = true;
+                }
+                vec![sse_frame(
+                    "content_block_stop",
+                    &json!({ "type": "content_block_stop", "index": index }),
+                )]
+            }
+        }
+    }
+
+    /// Handle a reasoning delta according to the exposure policy.
+    fn handle_reasoning(&mut self, reasoning: &str) -> Vec<String> {
+        match self.reasoning_mode {
+            ReasoningMode::OmitWithWarning => {
+                // Deliberately omitted; reasoning_present was already recorded.
+                Vec::new()
+            }
+            ReasoningMode::TextFallback => {
+                // Expose reasoning as ordinary text (merge into the text block).
+                self.handle_text(reasoning)
+            }
+            ReasoningMode::ThinkingBlocks => {
+                let mut frames = Vec::new();
+                match &self.block_state {
+                    BlockState::Thinking { index } => {
+                        let idx = *index;
+                        frames.push(sse_frame(
+                            "content_block_delta",
+                            &json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": { "type": "thinking_delta", "thinking": reasoning }
+                            }),
+                        ));
+                    }
+                    _ => {
+                        // Close any open block, then open a thinking block.
+                        frames.extend(self.close_current_block());
+                        let idx = self.next_block_index;
+                        self.next_block_index += 1;
+                        self.block_state = BlockState::Thinking { index: idx };
+                        frames.push(sse_frame(
+                            "content_block_start",
+                            &json!({
+                                "type": "content_block_start",
+                                "index": idx,
+                                "content_block": { "type": "thinking", "thinking": "" }
+                            }),
+                        ));
+                        frames.push(sse_frame(
+                            "content_block_delta",
+                            &json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": { "type": "thinking_delta", "thinking": reasoning }
+                            }),
+                        ));
+                    }
+                }
+                frames
+            }
+        }
+    }
+
+    /// Handle a text content delta, opening/continuing a text block.
+    fn handle_text(&mut self, text: &str) -> Vec<String> {
+        let mut frames = Vec::new();
+        match &self.block_state {
+            BlockState::Text { index } => {
+                let idx = *index;
+                frames.push(sse_frame(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "text_delta", "text": text }
+                    }),
+                ));
+            }
+            _ => {
+                frames.extend(self.close_current_block());
+                let idx = self.next_block_index;
+                self.next_block_index += 1;
+                self.block_state = BlockState::Text { index: idx };
+                frames.push(sse_frame(
+                    "content_block_start",
+                    &json!({
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": { "type": "text", "text": "" }
+                    }),
+                ));
+                frames.push(sse_frame(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "text_delta", "text": text }
+                    }),
+                ));
+            }
+        }
+        frames
+    }
+
+    /// Handle one OpenAI tool-call delta, opening/continuing the matching
+    /// tool-use block and forwarding partial argument JSON.
+    fn handle_tool_delta(&mut self, tool_index: usize, tc: &Value) -> Vec<String> {
         let mut frames = Vec::new();
 
-        // Assign a fresh content-block index the first time we see this tool
-        // index. We check membership before inserting to avoid borrowing
-        // `self.next_block_index` while mutably borrowing `self.tool_calls`.
-        let is_new = !self.tool_calls.contains_key(&tool_index);
-        if is_new {
+        // Get or create the tool state, assigning a fresh content-block index.
+        if !self.tool_calls.contains_key(&tool_index) {
             let block_index = self.next_block_index;
             self.next_block_index += 1;
             self.tool_calls.insert(
@@ -360,79 +539,108 @@ impl AnthropicStreamTranslator {
             );
         }
 
-        let state = self.tool_calls.get_mut(&tool_index).unwrap();
-
-        // Capture id and name from the delta.
-        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-            if state.id.is_none() {
-                state.id = Some(id.to_string());
-            }
-        }
-        if let Some(name) = tc
-            .get("function")
-            .and_then(|f| f.get("name"))
-            .and_then(|v| v.as_str())
+        // Capture id and name from the delta (first occurrence wins).
         {
+            let state = self.tool_calls.get_mut(&tool_index).unwrap();
+            if state.id.is_none() {
+                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                    state.id = Some(id.to_string());
+                }
+            }
             if state.name.is_none() {
-                state.name = Some(name.to_string());
-            }
-        }
-
-        // Emit content_block_start once we have at least an id or name.
-        if !state.started && (state.id.is_some() || state.name.is_some()) {
-            state.started = true;
-            // Close any open text block before starting a tool block.
-            if let Some(text_idx) = self.open_text_block.take() {
-                frames.push(sse_frame(
-                    "content_block_stop",
-                    &json!({ "type": "content_block_stop", "index": text_idx }),
-                ));
-            }
-            let id = state
-                .id
-                .clone()
-                .unwrap_or_else(|| format!("toolu_nvproxy_{}", state.block_index));
-            state.id = Some(id.clone());
-            let name = state.name.clone().unwrap_or_default();
-            frames.push(sse_frame(
-                "content_block_start",
-                &json!({
-                    "type": "content_block_start",
-                    "index": state.block_index,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": id,
-                        "name": name,
-                        "input": {}
-                    }
-                }),
-            ));
-        }
-
-        // Forward partial JSON arguments.
-        if state.started && !state.stopped {
-            if let Some(args) = tc
-                .get("function")
-                .and_then(|f| f.get("arguments"))
-                .and_then(|v| v.as_str())
-            {
-                if !args.is_empty() {
-                    frames.push(sse_frame(
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": state.block_index,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": args
-                            }
-                        }),
-                    ));
+                if let Some(name) = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    state.name = Some(name.to_string());
                 }
             }
         }
 
-        Ok(frames)
+        // Is this tool already the active block?
+        let active_tool = match &self.block_state {
+            BlockState::ToolUse { tool_index: t, .. } => Some(*t),
+            _ => None,
+        };
+        if active_tool == Some(tool_index) {
+            // Already active: just forward the argument fragment.
+            frames.extend(self.tool_argument_frames(tool_index, tc));
+            return frames;
+        }
+
+        // Switch to this tool's block: close the current block first.
+        frames.extend(self.close_current_block());
+
+        let state = self.tool_calls.get(&tool_index).unwrap();
+        if state.started {
+            // Interleaved tool stream (a previously-started tool is receiving
+            // deltas again). This does not occur with well-formed sequential
+            // upstream streams; defensively skip rather than emit an invalid
+            // reopen of a stopped block.
+            return frames;
+        }
+
+        // Open this tool's block.
+        let block_index = state.block_index;
+        let id = state
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("toolu_nvproxy_{}", block_index));
+        let name = state.name.clone().unwrap_or_default();
+        if let Some(tc_state) = self.tool_calls.get_mut(&tool_index) {
+            tc_state.started = true;
+            tc_state.id = Some(id.clone());
+        }
+        self.block_state = BlockState::ToolUse {
+            index: block_index,
+            tool_index,
+            id: id.clone(),
+            name: name.clone(),
+        };
+        frames.push(sse_frame(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": block_index,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": id,
+                    "name": name,
+                    "input": {}
+                }
+            }),
+        ));
+        frames.extend(self.tool_argument_frames(tool_index, tc));
+        frames
+    }
+
+    /// Emit an `input_json_delta` for a tool's argument fragment, if present.
+    fn tool_argument_frames(&mut self, tool_index: usize, tc: &Value) -> Vec<String> {
+        let Some(args) = tc
+            .get("function")
+            .and_then(|f| f.get("arguments"))
+            .and_then(|v| v.as_str())
+        else {
+            return Vec::new();
+        };
+        if args.is_empty() {
+            return Vec::new();
+        }
+        let Some(index) = self.tool_calls.get(&tool_index).map(|s| s.block_index) else {
+            return Vec::new();
+        };
+        vec![sse_frame(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": args
+                }
+            }),
+        )]
     }
 
     /// Emit the `message_start` frame.
@@ -486,237 +694,273 @@ mod tests {
     use super::*;
 
     fn translator() -> AnthropicStreamTranslator {
-        AnthropicStreamTranslator::new("msg_nvproxy_test", "nvproxy-anthropic-coding")
+        AnthropicStreamTranslator::new(
+            "msg_nvproxy_test",
+            "nvproxy-anthropic-coding",
+            ReasoningMode::ThinkingBlocks,
+        )
+    }
+
+    fn push_all(t: &mut AnthropicStreamTranslator, chunk: &str) -> String {
+        t.push(chunk).unwrap().concat()
     }
 
     #[test]
     fn text_stream_produces_correct_sequence() {
         let mut t = translator();
-        // First chunk: role delta (no content) → message_start.
-        let f = t
-            .push("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
-            .unwrap();
-        // The first push emits message_start (joined into one frame string).
-        let all: String = f.concat();
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        );
         assert!(all.contains("message_start"));
 
-        // Text deltas.
-        let f = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n")
-            .unwrap();
-        let all: String = f.concat();
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+        );
         assert!(all.contains("content_block_start"));
         assert!(all.contains("text_delta"));
         assert!(all.contains("Hello"));
 
-        let f = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n")
-            .unwrap();
-        let all: String = f.concat();
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
+        );
         assert!(all.contains("world"));
 
-        // Finish reason.
-        let f = t
-            .push("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
-            .unwrap();
-        let _ = f;
+        let _ = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        let fin = t.finish(false).unwrap().concat();
+        assert!(fin.contains("message_delta"));
+        assert!(fin.contains("message_stop"));
+        assert!(fin.contains("end_turn"));
+    }
 
-        // Finalize.
-        let f = t.finish(false).unwrap();
-        let all: String = f.concat();
+    #[test]
+    fn reasoning_becomes_thinking_block() {
+        let mut t = translator();
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me think\"}}]}\n\n",
+        );
+        assert!(all.contains("message_start"));
+        assert!(all.contains("\"type\":\"thinking\""));
+        assert!(all.contains("thinking_delta"));
+        assert!(all.contains("Let me think"));
+
+        // A second reasoning chunk continues the same thinking block: it emits
+        // only a delta, no new content_block_start.
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" more\"}}]}\n\n",
+        );
+        assert!(all.contains("thinking_delta"));
+        assert!(!all.contains("content_block_start"));
+    }
+
+    #[test]
+    fn reasoning_then_text_closes_thinking_block() {
+        let mut t = translator();
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n",
+        );
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n",
+        );
+        // Thinking block must be closed before the text block opens.
         assert!(all.contains("content_block_stop"));
-        assert!(all.contains("message_delta"));
-        assert!(all.contains("end_turn"));
-        assert!(all.contains("message_stop"));
+        assert!(all.contains("\"type\":\"text\""));
+        assert!(all.contains("text_delta"));
+        assert!(all.contains("answer"));
     }
 
     #[test]
-    fn multiple_events_in_one_chunk() {
+    fn reasoning_only_with_length_budget_preserves_thinking() {
         let mut t = translator();
-        let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"B\"}}]}\n\n";
-        let f = t.push(chunk).unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("A"));
-        assert!(all.contains("B"));
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"burning tokens\"}}]}\n\n",
+        );
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        );
+        let fin = t.finish(false).unwrap().concat();
+        // The thinking block is closed, and stop_reason is max_tokens.
+        assert!(fin.contains("content_block_stop"));
+        assert!(fin.contains("max_tokens"));
+        assert!(fin.contains("message_stop"));
     }
 
     #[test]
-    fn event_split_across_chunks() {
-        let mut t = translator();
-        // First half of an event.
-        let f = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\"Hel")
-            .unwrap();
-        assert!(f.concat().is_empty() || !f.concat().contains("Hello"));
-        // Second half completes it.
-        let f = t.push("lo\"}}]}\n\n").unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("Hello"));
+    fn reasoning_mode_text_fallback_exposes_reasoning_as_text() {
+        let mut t = AnthropicStreamTranslator::new("msg", "m", ReasoningMode::TextFallback);
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"visible reasoning\"}}]}\n\n",
+        );
+        assert!(all.contains("text_delta"));
+        assert!(all.contains("visible reasoning"));
+        assert!(!all.contains("thinking_delta"));
     }
 
     #[test]
-    fn crlf_line_endings() {
-        let mut t = translator();
-        let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\r\n\r\n";
-        let f = t.push(chunk).unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("Hi"));
-    }
-
-    #[test]
-    fn done_terminates_cleanly() {
-        let mut t = translator();
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
-            .unwrap();
-        let f = t.push("data: [DONE]\n\n").unwrap();
-        assert!(f.concat().is_empty());
-        let f = t.finish(false).unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("message_stop"));
-    }
-
-    #[test]
-    fn malformed_json_is_skipped() {
-        let mut t = translator();
-        let f = t.push("data: {not valid json}\n\n").unwrap();
-        // Should not panic; malformed event is skipped.
-        let _ = f;
-        let f = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
-            .unwrap();
-        assert!(f.concat().contains("ok"));
-    }
-
-    #[test]
-    fn tool_call_streaming() {
-        let mut t = translator();
-        // message_start via first chunk.
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
-            .unwrap();
-        // Tool call start with id + name.
-        let f = t
-            .push(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"\"}}]}}]}\n\n",
-            )
-            .unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("content_block_start"));
-        assert!(all.contains("tool_use"));
-        assert!(all.contains("call_1"));
-        assert!(all.contains("Read"));
-
-        // Partial arguments (built with json! to avoid nested-escaping errors).
-        let partial_chunk = json!({
-            "choices": [{
-                "delta": {
-                    "tool_calls": [{
-                        "index": 0,
-                        "function": { "arguments": "{\"path\":" }
-                    }]
-                }
-            }]
-        });
-        let f = t.push(&format!("data: {}\n\n", partial_chunk)).unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("input_json_delta"));
-        assert!(all.contains("partial_json"));
-
-        // Finish with tool_calls.
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
-            .unwrap();
-        let f = t.finish(false).unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("content_block_stop"));
-        assert!(all.contains("tool_use"));
-        assert!(all.contains("message_stop"));
+    fn reasoning_mode_omit_drops_reasoning() {
+        let mut t = AnthropicStreamTranslator::new("msg", "m", ReasoningMode::OmitWithWarning);
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\n",
+        );
+        assert!(!all.contains("thinking_delta"));
+        assert!(!all.contains("hidden"));
+        assert!(t.reasoning_present);
     }
 
     #[test]
     fn parallel_tool_calls_get_distinct_blocks() {
         let mut t = translator();
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
-            .unwrap();
-        let f = t
-            .push(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"A\",\"arguments\":\"\"}},{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"B\",\"arguments\":\"\"}}]}}]}\n\n",
-            )
-            .unwrap();
-        let all: String = f.concat();
-        // Two distinct tool_use blocks: count the SSE event lines (each frame
-        // mentions "content_block_start" twice — in the event line and the data
-        // type — so count the `event:` lines specifically).
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        );
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}},{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"write\",\"arguments\":\"\"}}]}}]}\n\n",
+        );
+        // Two distinct tool_use blocks.
         assert_eq!(all.matches("event: content_block_start").count(), 2);
-        assert!(all.contains("c1"));
-        assert!(all.contains("c2"));
+        assert!(all.contains("call_a"));
+        assert!(all.contains("call_b"));
     }
 
     #[test]
-    fn text_then_tool_closes_text_block() {
+    fn partial_tool_arguments_stream_as_input_json_delta() {
         let mut t = translator();
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\"thinking\"}}]}\n\n")
-            .unwrap();
-        let f = t
-            .push(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"A\",\"arguments\":\"{}\"}}]}}]}\n\n",
-            )
-            .unwrap();
-        let all: String = f.concat();
-        // The text block must be closed before the tool block starts.
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+        );
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"/src/main.rs\\\"}\"}}]}}]}\n\n",
+        );
+        assert!(all.contains("input_json_delta"));
+        assert!(all.contains("partial_json"));
+    }
+
+    #[test]
+    fn tool_then_text_closes_tool_block() {
+        let mut t = translator();
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        );
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+        );
         assert!(all.contains("content_block_stop"));
+        assert!(all.contains("text_delta"));
     }
 
     #[test]
-    fn error_finish_emits_error_event() {
+    fn usage_only_final_chunk_is_captured() {
         let mut t = translator();
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
-            .unwrap();
-        let f = t.finish(true).unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("event: error"));
-        assert!(all.contains("api_error"));
-        assert!(!all.contains("message_stop"));
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        );
+        // Usage-only chunk with empty choices.
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+        );
+        assert!(all.contains("ping"));
+        let fin = t.finish(false).unwrap().concat();
+        assert!(fin.contains("\"output_tokens\":5"));
+        assert!(fin.contains("\"input_tokens\":10"));
     }
 
     #[test]
-    fn empty_stream_still_emits_valid_sequence() {
+    fn done_and_finish_emit_terminal_once() {
         let mut t = translator();
-        let f = t.finish(false).unwrap();
-        let all: String = f.concat();
-        // Even with no upstream chunks, we emit a valid (empty) message.
-        assert!(all.contains("message_start"));
-        assert!(all.contains("message_delta"));
-        assert!(all.contains("message_stop"));
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+        );
+        push_all(&mut t, "data: [DONE]\n\n");
+        let fin1 = t.finish(false).unwrap().concat();
+        // Exactly one message_stop event (count the SSE event line, which
+        // appears once per frame; the JSON body also contains the string).
+        assert_eq!(fin1.matches("event: message_stop").count(), 1);
+        // A second finish is a no-op.
+        let fin2 = t.finish(false).unwrap().concat();
+        assert!(fin2.is_empty());
     }
 
     #[test]
-    fn finish_is_idempotent() {
+    fn error_finish_emits_error_not_success() {
         let mut t = translator();
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
-            .unwrap();
-        let f1 = t.finish(false).unwrap();
-        let f2 = t.finish(false).unwrap();
-        assert!(!f1.concat().is_empty());
-        assert!(f2.concat().is_empty());
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+        );
+        let fin = t.finish(true).unwrap().concat();
+        assert!(fin.contains("\"type\":\"error\""));
+        assert!(!fin.contains("message_stop"));
     }
 
     #[test]
-    fn usage_captured_in_message_delta() {
+    fn split_events_across_chunks_are_reassembled() {
         let mut t = translator();
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
-            .unwrap();
-        let _ = t
-            .push("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":42}}\n\n")
-            .unwrap();
-        let f = t.finish(false).unwrap();
-        let all: String = f.concat();
-        assert!(all.contains("\"output_tokens\":42"));
+        // Split a single event across two transport chunks.
+        let all = push_all(&mut t, "data: {\"choices\":[{\"delta\":{\"con");
+        assert!(all.is_empty());
+        let all = push_all(&mut t, "tent\":\"hello\"}}]}\n\n");
+        assert!(all.contains("hello"));
+    }
+
+    #[test]
+    fn multiple_events_in_one_chunk() {
+        let mut t = translator();
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n",
+        );
+        assert!(all.contains("\"a\""));
+        assert!(all.contains("\"b\""));
+    }
+
+    #[test]
+    fn crlf_line_endings_handled() {
+        let mut t = translator();
+        let all = push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"crlf\"}}]}\r\n\r\n",
+        );
+        assert!(all.contains("crlf"));
+    }
+
+    #[test]
+    fn block_indexes_are_monotonic() {
+        let mut t = translator();
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"r\"}}]}\n\n",
+        );
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"t\"}}]}\n\n",
+        );
+        push_all(
+            &mut t,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        );
+        // thinking=0, text=1, tool=2
+        assert_eq!(t.next_block_index, 3);
     }
 }

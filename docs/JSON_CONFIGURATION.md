@@ -51,7 +51,14 @@ Override the location with `--json-config PATH` on any command.
       "anthropic_display_name": "NVProxy Coding (NVIDIA)",
       "description": "Coding model",
       "enabled": true,
-      "parameters": { "temperature": 0.2, "top_p": 0.9 }
+      "parameters": { "temperature": 0.2, "top_p": 0.9 },
+      "anthropic": {
+        "enabled": true,
+        "reasoning_enabled": true,
+        "thinking_mode": "thinking_blocks",
+        "reasoning_model": "nvidia-reasoning-model",
+        "completion_model": "nvidia-model-name"
+      }
     }
   }
 }
@@ -81,10 +88,25 @@ A redacted, validated sample is at `config/config.example.json`.
   Anthropic model-discovery listing.
 - `models.<alias>.enabled`: whether the alias may serve new requests.
 - `models.<alias>.parameters`: optional default sampling parameters.
+- `models.<alias>.anthropic`: optional per-model Anthropic routing/behavior
+  overrides (all sub-fields optional):
+  - `enabled`: whether this model is exposed for Anthropic requests.
+  - `reasoning_enabled`: whether reasoning is expected for this model
+    (informational; the exposure policy still governs what is surfaced).
+  - `thinking_mode`: per-model override of the global `reasoning_mode`
+    (`thinking_blocks`, `text_fallback`, `omit_with_warning`).
+  - `reasoning_model`: optional distinct upstream model id used when reasoning is
+    requested. Must reference a configured, enabled model (validated at load).
+  - `completion_model`: optional distinct upstream model id for ordinary
+    completion. Must reference a configured, enabled model.
 
-The `anthropic_model_id` and `anthropic_display_name` fields are backward-
-compatible optional additions; existing configurations without them continue to
-work unchanged.
+Reasoning routing is explicit configuration only — nvproxy never infers reasoning
+capability from a model name. The global default lives in the TOML
+`[anthropic] reasoning_mode` (default `thinking_blocks`).
+
+The `anthropic_model_id`, `anthropic_display_name`, and `anthropic` fields are
+backward-compatible optional additions; existing configurations without them
+continue to work unchanged.
 
 Unknown fields are ignored on read (forward-compatible).
 

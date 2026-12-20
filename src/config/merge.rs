@@ -68,6 +68,7 @@ pub fn apply_json(cfg: &mut Config, json: &JsonConfig) -> Result<usize, Error> {
     let mut anthropic_aliases = std::collections::BTreeMap::new();
     let mut anthropic_display_names = std::collections::BTreeMap::new();
     let mut anthropic_descriptions = std::collections::BTreeMap::new();
+    let mut anthropic_routing = std::collections::BTreeMap::new();
     let mut contributed = 0usize;
     for (alias, model) in &json.models {
         if !model.enabled {
@@ -91,6 +92,34 @@ pub fn apply_json(cfg: &mut Config, json: &JsonConfig) -> Result<usize, Error> {
             if !model.description.is_empty() {
                 anthropic_descriptions.insert(aid.clone(), model.description.clone());
             }
+            // Per-model Anthropic routing. Resolve reasoning/completion model
+            // references (registry aliases) to upstream model ids. Validation in
+            // the JSON config already guaranteed these reference enabled models.
+            if let Some(ar) = &model.anthropic {
+                let resolve = |name: &Option<String>| -> Option<String> {
+                    name.as_ref().and_then(|n| {
+                        // A reasoning/completion model may itself be an alias;
+                        // prefer its registry model_id, else treat as upstream id.
+                        json.models
+                            .get(n)
+                            .map(|m| m.model_id.clone())
+                            .or_else(|| Some(n.clone()))
+                    })
+                };
+                anthropic_routing.insert(
+                    aid.clone(),
+                    crate::config::AnthropicModelRouting {
+                        enabled: ar.enabled,
+                        reasoning_enabled: ar.reasoning_enabled,
+                        thinking_mode: ar
+                            .thinking_mode
+                            .as_deref()
+                            .map(crate::config::ReasoningMode::parse),
+                        reasoning_model: resolve(&ar.reasoning_model),
+                        completion_model: resolve(&ar.completion_model),
+                    },
+                );
+            }
         }
     }
 
@@ -100,6 +129,7 @@ pub fn apply_json(cfg: &mut Config, json: &JsonConfig) -> Result<usize, Error> {
     cfg.models.anthropic_aliases = anthropic_aliases;
     cfg.models.anthropic_display_names = anthropic_display_names;
     cfg.models.anthropic_descriptions = anthropic_descriptions;
+    cfg.models.anthropic_routing = anthropic_routing;
 
     // Default model: use the JSON default if it resolved to an enabled model.
     if let Some(default_alias) = &json.settings.default_model {

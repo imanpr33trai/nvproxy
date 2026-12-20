@@ -144,6 +144,37 @@ pub struct ModelEntry {
     /// Optional Anthropic-facing display name (for model discovery listings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_display_name: Option<String>,
+    /// Optional Anthropic-specific routing and behavior overrides.
+    /// Backward-compatible optional field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic: Option<AnthropicRouting>,
+}
+
+/// Per-model Anthropic routing / behavior overrides.
+///
+/// All fields are optional; an absent `anthropic` object means "use the global
+/// defaults". Reasoning routing is explicit configuration only — nvproxy never
+/// infers reasoning capability from a model name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnthropicRouting {
+    /// Whether this model is exposed for Anthropic requests at all.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Whether reasoning is expected/enabled for this model. Informational:
+    /// the exposure policy (`reasoning_mode`) still governs what is surfaced.
+    #[serde(default)]
+    pub reasoning_enabled: bool,
+    /// Override the global reasoning exposure mode for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_mode: Option<String>,
+    /// Optional distinct upstream model id used when reasoning is requested.
+    /// Must reference a configured model; validated at load time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_model: Option<String>,
+    /// Optional distinct upstream model id used for ordinary completion when a
+    /// separate reasoning model is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_model: Option<String>,
 }
 
 impl ModelEntry {
@@ -157,6 +188,7 @@ impl ModelEntry {
             parameters: BTreeMap::new(),
             anthropic_model_id: None,
             anthropic_display_name: None,
+            anthropic: None,
         }
     }
 }
@@ -232,6 +264,49 @@ impl JsonConfig {
                     return Err(Error::BadRequest(format!(
                         "duplicate anthropic_model_id '{aid}' (must be unique)"
                     )));
+                }
+            }
+            // Reasoning routing must reference configured, enabled models.
+            if let Some(ar) = &model.anthropic {
+                if let Some(rm) = &ar.reasoning_model {
+                    if rm.trim().is_empty() {
+                        return Err(Error::BadRequest(format!(
+                            "model '{alias}' has an empty anthropic.reasoning_model"
+                        )));
+                    }
+                    match self.models.get(rm) {
+                        None => {
+                            return Err(Error::BadRequest(format!(
+                                "model '{alias}' anthropic.reasoning_model '{rm}' does not match any configured model"
+                            )));
+                        }
+                        Some(target) if !target.enabled => {
+                            return Err(Error::BadRequest(format!(
+                                "model '{alias}' anthropic.reasoning_model '{rm}' is disabled"
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if let Some(cm) = &ar.completion_model {
+                    if cm.trim().is_empty() {
+                        return Err(Error::BadRequest(format!(
+                            "model '{alias}' has an empty anthropic.completion_model"
+                        )));
+                    }
+                    match self.models.get(cm) {
+                        None => {
+                            return Err(Error::BadRequest(format!(
+                                "model '{alias}' anthropic.completion_model '{cm}' does not match any configured model"
+                            )));
+                        }
+                        Some(target) if !target.enabled => {
+                            return Err(Error::BadRequest(format!(
+                                "model '{alias}' anthropic.completion_model '{cm}' is disabled"
+                            )));
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -358,5 +433,78 @@ mod tests {
         assert!(!p.has_key());
         p.api_key = "secret".into();
         assert!(p.has_key());
+    }
+
+    #[test]
+    fn anthropic_routing_with_valid_reasoning_model_is_valid() {
+        let mut cfg = sample();
+        let mut m = ModelEntry::new("nvidia", "nvidia/model");
+        m.anthropic = Some(AnthropicRouting {
+            enabled: true,
+            reasoning_enabled: true,
+            thinking_mode: Some("thinking_blocks".into()),
+            reasoning_model: Some("reasoner".into()),
+            completion_model: None,
+        });
+        cfg.models.insert("main".into(), m);
+        cfg.models.insert(
+            "reasoner".into(),
+            ModelEntry::new("nvidia", "nvidia/reasoner"),
+        );
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn anthropic_routing_unknown_reasoning_model_rejected() {
+        let mut cfg = sample();
+        let mut m = ModelEntry::new("nvidia", "nvidia/model");
+        m.anthropic = Some(AnthropicRouting {
+            enabled: true,
+            reasoning_enabled: true,
+            thinking_mode: None,
+            reasoning_model: Some("does-not-exist".into()),
+            completion_model: None,
+        });
+        cfg.models.insert("main".into(), m);
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match any configured model")
+        );
+    }
+
+    #[test]
+    fn anthropic_routing_disabled_reasoning_model_rejected() {
+        let mut cfg = sample();
+        let mut reasoner = ModelEntry::new("nvidia", "nvidia/reasoner");
+        reasoner.enabled = false;
+        cfg.models.insert("reasoner".into(), reasoner);
+        let mut m = ModelEntry::new("nvidia", "nvidia/model");
+        m.anthropic = Some(AnthropicRouting {
+            enabled: true,
+            reasoning_enabled: true,
+            thinking_mode: None,
+            reasoning_model: Some("reasoner".into()),
+            completion_model: None,
+        });
+        cfg.models.insert("main".into(), m);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("is disabled"));
+    }
+
+    #[test]
+    fn anthropic_routing_serializes_omitting_none() {
+        let mut m = ModelEntry::new("nvidia", "nvidia/model");
+        m.anthropic = Some(AnthropicRouting {
+            enabled: true,
+            reasoning_enabled: false,
+            thinking_mode: Some("text_fallback".into()),
+            reasoning_model: None,
+            completion_model: None,
+        });
+        let json = serde_json::to_value(&m).unwrap();
+        // None fields are omitted.
+        assert!(json["anthropic"]["reasoning_model"].is_null());
+        assert_eq!(json["anthropic"]["thinking_mode"], "text_fallback");
     }
 }

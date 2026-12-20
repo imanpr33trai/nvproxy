@@ -38,6 +38,12 @@ pub struct MockConfig {
     pub fail_first_n: Option<usize>,
     /// If true, stream a tool-call response (for Anthropic tool streaming tests).
     pub stream_tools: bool,
+    /// If true, stream a reasoning response (reasoning_content deltas followed
+    /// by text), for Anthropic thinking-block streaming tests.
+    pub stream_reasoning: bool,
+    /// If true, stream a reasoning-only response that exhausts its token budget
+    /// (finish_reason "length" with no answer text).
+    pub stream_reasoning_only: bool,
 }
 
 /// State shared by the mock provider handlers.
@@ -189,6 +195,14 @@ async fn chat_completions(
         return tool_streaming_response();
     }
 
+    if state.config.stream_reasoning {
+        return reasoning_streaming_response(false);
+    }
+
+    if state.config.stream_reasoning_only {
+        return reasoning_streaming_response(true);
+    }
+
     if state.config.stream {
         return streaming_response(state.config.interrupt_stream);
     }
@@ -263,6 +277,56 @@ fn tool_streaming_response() -> Response {
         // Finish with tool_calls.
         yield Ok(bytes::Bytes::from(
             "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        ));
+        yield Ok(bytes::Bytes::from("data: [DONE]\n\n"));
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// Build a streaming SSE response with reasoning_content deltas.
+///
+/// When `reasoning_only` is true, the stream exhausts its token budget during
+/// reasoning (finish_reason "length") and emits no answer text — mirroring the
+/// observed `thinkingmachines/inkling-2-mini` behavior under a tight budget.
+fn reasoning_streaming_response(reasoning_only: bool) -> Response {
+    let stream = async_stream::stream! {
+        // Role delta → triggers message_start in the translator.
+        yield Ok::<_, std::io::Error>(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+        ));
+        // Reasoning deltas.
+        yield Ok(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Let me \"},\"finish_reason\":null}]}\n\n",
+        ));
+        yield Ok(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think about this.\"},\"finish_reason\":null}]}\n\n",
+        ));
+        if !reasoning_only {
+            // Answer text deltas.
+            yield Ok(bytes::Bytes::from(
+                "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"The answer\"},\"finish_reason\":null}]}\n\n",
+            ));
+            yield Ok(bytes::Bytes::from(
+                "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" is 42.\"},\"finish_reason\":null}]}\n\n",
+            ));
+            // Finish with stop.
+            yield Ok(bytes::Bytes::from(
+                "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            ));
+        } else {
+            // Budget exhausted during reasoning.
+            yield Ok(bytes::Bytes::from(
+                "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            ));
+        }
+        // Usage chunk.
+        yield Ok(bytes::Bytes::from(
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":25,\"total_tokens\":35}}\n\n",
         ));
         yield Ok(bytes::Bytes::from("data: [DONE]\n\n"));
     };

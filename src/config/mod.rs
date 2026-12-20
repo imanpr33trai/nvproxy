@@ -20,8 +20,58 @@ pub struct Config {
     pub retry: RetryConfig,
     pub models: ModelsConfig,
     pub logging: LoggingConfig,
+    /// Anthropic-facing behavior (reasoning exposure policy, etc.).
+    pub anthropic: AnthropicConfig,
     /// Path the config was loaded from, for diagnostics.
     pub source: Option<String>,
+}
+
+/// How the Anthropic adapter exposes upstream reasoning to Anthropic clients.
+///
+/// NVIDIA reasoning models return `reasoning_content` / `reasoning` fields that
+/// have no signed-thinking equivalent in Anthropic's protocol. This policy
+/// controls whether and how that content is surfaced. It never fabricates
+/// signatures and never changes the caller's `max_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningMode {
+    /// Expose provider reasoning as Anthropic `thinking` content blocks.
+    /// Default: this is the most useful behavior and Claude Code tolerates
+    /// unsigned thinking blocks (it does not verify signatures).
+    #[default]
+    ThinkingBlocks,
+    /// Expose reasoning as ordinary text blocks (for clients that reject
+    /// thinking blocks).
+    TextFallback,
+    /// Deliberately omit reasoning, recording only that it was present.
+    OmitWithWarning,
+}
+
+impl ReasoningMode {
+    /// Parse from a config string. Unknown values fall back to the default.
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "thinking_blocks" => ReasoningMode::ThinkingBlocks,
+            "text_fallback" => ReasoningMode::TextFallback,
+            "omit_with_warning" => ReasoningMode::OmitWithWarning,
+            _ => ReasoningMode::default(),
+        }
+    }
+
+    /// The canonical config string for this mode.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReasoningMode::ThinkingBlocks => "thinking_blocks",
+            ReasoningMode::TextFallback => "text_fallback",
+            ReasoningMode::OmitWithWarning => "omit_with_warning",
+        }
+    }
+}
+
+/// Anthropic-facing adapter configuration.
+#[derive(Debug, Clone, Default)]
+pub struct AnthropicConfig {
+    /// How upstream reasoning is exposed to Anthropic clients.
+    pub reasoning_mode: ReasoningMode,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +231,27 @@ pub struct ModelsConfig {
     pub anthropic_display_names: BTreeMap<String, String>,
     /// Anthropic-facing model id -> description (for model discovery).
     pub anthropic_descriptions: BTreeMap<String, String>,
+    /// Anthropic-facing model id -> per-model routing/behavior overrides.
+    /// Populated from the JSON config's `models.*.anthropic` fields.
+    pub anthropic_routing: BTreeMap<String, AnthropicModelRouting>,
+}
+
+/// Resolved per-model Anthropic routing for a client-facing Anthropic model id.
+///
+/// `reasoning_model` / `completion_model` hold the **upstream** model ids
+/// (already resolved from the registry aliases at merge time).
+#[derive(Debug, Clone, Default)]
+pub struct AnthropicModelRouting {
+    /// Whether this model is exposed for Anthropic requests.
+    pub enabled: bool,
+    /// Whether reasoning is expected for this model (informational).
+    pub reasoning_enabled: bool,
+    /// Per-model override of the global reasoning exposure mode.
+    pub thinking_mode: Option<ReasoningMode>,
+    /// Upstream model id to use when reasoning is requested (if configured).
+    pub reasoning_model: Option<String>,
+    /// Upstream model id to use for ordinary completion (if configured).
+    pub completion_model: Option<String>,
 }
 
 #[derive(Debug, Clone)]

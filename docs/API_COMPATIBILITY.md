@@ -8,7 +8,8 @@ tool-call support, streaming behavior, and known limitations.
 | Protocol | Endpoint | Status | Streaming | Non-streaming | Tool calls |
 |---|---|---|---|---|---|
 | OpenAI Chat Completions | `POST /v1/chat/completions` | **Existing** | Yes | Yes | Yes |
-| Anthropic Messages | `POST /v1/messages` | **New implementation** | Yes | Yes | Yes |
+| Anthropic Messages | `POST /v1/messages` | **Implemented (V2)** | Yes | Yes | Yes |
+| Anthropic reasoning → thinking | `POST /v1/messages` | **Implemented (V2)** | Yes | Yes | — |
 | Anthropic model discovery | `GET /v1/models` | **New compatibility** | — | — | — |
 | Anthropic token counting | `POST /v1/messages/count_tokens` | Optional/unavailable | — | — | — |
 | Claude Code connection warming | `GET/HEAD /api/hello` | **New** | — | — | — |
@@ -21,9 +22,12 @@ tool-call support, streaming behavior, and known limitations.
 > protocol.
 
 The Anthropic Messages adapter translates between the Anthropic protocol and
-NVIDIA Chat Completions in both directions, including streaming SSE and tool
-calls. See [docs/ANTHROPIC_COMPATIBILITY.md](ANTHROPIC_COMPATIBILITY.md) for the
-full feature set, translation tables, and limitations.
+NVIDIA Chat Completions in both directions, including streaming SSE, tool calls,
+and reasoning→thinking translation (V2). See
+[docs/ANTHROPIC_COMPATIBILITY_V2.md](ANTHROPIC_COMPATIBILITY_V2.md) for the
+reasoning/streaming-state-machine details and
+[docs/ANTHROPIC_COMPATIBILITY.md](ANTHROPIC_COMPATIBILITY.md) for the baseline
+feature set, translation tables, and limitations.
 
 ## Endpoints
 
@@ -105,7 +109,12 @@ Error `type` and `code` values are stable and documented in `src/errors.rs`.
 
 - **OpenAI Responses** (`/v1/responses`) is not implemented. Requests to it are
   not routed (the route is not registered).
-- **Anthropic Messages** (`/v1/messages`) is not implemented.
+- **Anthropic Messages** (`/v1/messages`) is implemented, including streaming and
+  tool calls. Reasoning models are translated to Anthropic `thinking` blocks
+  (configurable via `reasoning_mode`); signed thinking signatures, prompt-cache
+  savings, context management, exact token counts, and server-side safety review
+  are **not** provided by the NVIDIA upstream. See
+  [docs/ANTHROPIC_COMPATIBILITY_V2.md](ANTHROPIC_COMPATIBILITY_V2.md).
 - **Multimodal content** is forwarded as-is; whether NVIDIA supports a given
   input depends on the model.
 - **Logprobs** are forwarded but NVIDIA support depends on the model.

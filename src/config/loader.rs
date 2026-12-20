@@ -60,6 +60,8 @@ pub fn from_toml(text: &str) -> Result<Config, Error> {
         models: Option<RawModels>,
         #[serde(default)]
         logging: Option<RawLogging>,
+        #[serde(default)]
+        anthropic: Option<RawAnthropic>,
     }
 
     #[derive(serde::Deserialize, Default)]
@@ -117,6 +119,11 @@ pub fn from_toml(text: &str) -> Result<Config, Error> {
     struct RawLogging {
         level: Option<String>,
         format: Option<String>,
+    }
+
+    #[derive(serde::Deserialize, Default)]
+    struct RawAnthropic {
+        reasoning_mode: Option<String>,
     }
 
     let raw: Raw = toml::from_str(text)
@@ -219,6 +226,12 @@ pub fn from_toml(text: &str) -> Result<Config, Error> {
         }
         if let Some(v) = l.format {
             cfg.logging.format = v;
+        }
+    }
+
+    if let Some(a) = raw.anthropic {
+        if let Some(v) = a.reasoning_mode {
+            cfg.anthropic.reasoning_mode = super::ReasoningMode::parse(&v);
         }
     }
 

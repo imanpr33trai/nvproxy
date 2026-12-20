@@ -661,11 +661,60 @@ fn validate_base64(data: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Extract upstream reasoning text from an OpenAI message, if present.
+///
+/// NVIDIA reasoning models emit reasoning under `reasoning_content` (observed
+/// on `thinkingmachines/inkling-2-mini`) or `reasoning`. Policy: prefer
+/// `reasoning_content` when present and non-empty, else fall back to `reasoning`.
+/// The two are never concatenated (that would duplicate information without
+/// evidence the provider intends both to be exposed).
+pub fn extract_reasoning(message: &Value) -> Option<String> {
+    for field in ["reasoning_content", "reasoning"] {
+        if let Some(s) = message.get(field).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract reasoning from an arbitrary JSON object (e.g. a streaming delta).
+/// Same selection policy as [`extract_reasoning`].
+pub fn extract_reasoning_from_value(obj: &Value) -> Option<String> {
+    extract_reasoning(obj)
+}
+
 /// Convert an OpenAI Chat Completions response into an Anthropic Message object.
 ///
 /// `client_model` is the Anthropic-facing model id to report back to the client
 /// (so the client sees its own alias, not the upstream id).
+///
+/// Backward-compatible wrapper that applies the default reasoning exposure
+/// policy ([`crate::config::ReasoningMode::ThinkingBlocks`]).
 pub fn openai_response_to_anthropic(response: &Value, client_model: &str) -> Result<Value, Error> {
+    openai_response_to_anthropic_with_mode(
+        response,
+        client_model,
+        crate::config::ReasoningMode::default(),
+    )
+}
+
+/// Convert an OpenAI Chat Completions response into an Anthropic Message object,
+/// applying an explicit reasoning exposure policy.
+///
+/// Reasoning (when present) is emitted as an ordered leading block before the
+/// answer text and any tool-use blocks:
+/// - [`ReasoningMode::ThinkingBlocks`]: a `thinking` block (no fabricated
+///   `signature`).
+/// - [`ReasoningMode::TextFallback`]: an ordinary `text` block.
+/// - [`ReasoningMode::OmitWithWarning`]: reasoning is dropped (the route logs
+///   that reasoning was present, without logging its content).
+pub fn openai_response_to_anthropic_with_mode(
+    response: &Value,
+    client_model: &str,
+    reasoning_mode: crate::config::ReasoningMode,
+) -> Result<Value, Error> {
     let choice = response
         .get("choices")
         .and_then(|v| v.as_array())
@@ -682,6 +731,22 @@ pub fn openai_response_to_anthropic(response: &Value, client_model: &str) -> Res
         .unwrap_or("stop");
 
     let mut content_blocks: Vec<Value> = Vec::new();
+
+    // Reasoning → leading block (per the exposure policy). This is emitted
+    // BEFORE the answer text and tool calls to preserve upstream ordering.
+    if let Some(reasoning) = extract_reasoning(message) {
+        match reasoning_mode {
+            crate::config::ReasoningMode::ThinkingBlocks => {
+                content_blocks.push(json!({ "type": "thinking", "thinking": reasoning }));
+            }
+            crate::config::ReasoningMode::TextFallback => {
+                content_blocks.push(json!({ "type": "text", "text": reasoning }));
+            }
+            crate::config::ReasoningMode::OmitWithWarning => {
+                // Deliberately omitted; the caller records the event.
+            }
+        }
+    }
 
     // Text content.
     let text = message
@@ -829,6 +894,7 @@ fn value_kind(v: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ReasoningMode;
 
     #[test]
     fn simple_user_message() {
@@ -1146,5 +1212,129 @@ mod tests {
         let msg = openai_response_to_anthropic(&response, "m").unwrap();
         assert_eq!(msg["usage"]["input_tokens"], 0);
         assert_eq!(msg["usage"]["output_tokens"], 0);
+    }
+
+    // ---- Reasoning → thinking conversion (V2) ----
+
+    #[test]
+    fn extract_reasoning_prefers_reasoning_content() {
+        let m = json!({ "reasoning_content": "primary", "reasoning": "secondary" });
+        assert_eq!(extract_reasoning(&m).unwrap(), "primary");
+    }
+
+    #[test]
+    fn extract_reasoning_falls_back_to_reasoning() {
+        let m = json!({ "reasoning": "only" });
+        assert_eq!(extract_reasoning(&m).unwrap(), "only");
+    }
+
+    #[test]
+    fn extract_reasoning_empty_string_is_absent() {
+        let m = json!({ "reasoning_content": "" });
+        assert!(extract_reasoning(&m).is_none());
+    }
+
+    #[test]
+    fn non_stream_reasoning_becomes_thinking_block_first() {
+        let response = json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "The answer is 42",
+                    "reasoning_content": "Let me compute this."
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 20 }
+        });
+        let msg =
+            openai_response_to_anthropic_with_mode(&response, "m", ReasoningMode::ThinkingBlocks)
+                .unwrap();
+        let content = msg["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], json!("thinking"));
+        assert_eq!(content[0]["thinking"], json!("Let me compute this."));
+        assert_eq!(content[1]["type"], json!("text"));
+        assert_eq!(content[1]["text"], json!("The answer is 42"));
+        // No fabricated signature field.
+        assert!(content[0].get("signature").is_none());
+    }
+
+    #[test]
+    fn non_stream_reasoning_only_preserves_thinking_block() {
+        let response = json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "message": { "role": "assistant", "content": null, "reasoning_content": "burning budget" },
+                "finish_reason": "length"
+            }]
+        });
+        let msg =
+            openai_response_to_anthropic_with_mode(&response, "m", ReasoningMode::ThinkingBlocks)
+                .unwrap();
+        let content = msg["content"].as_array().unwrap();
+        // Not an empty array: the reasoning is preserved.
+        assert!(!content.is_empty());
+        assert_eq!(content[0]["type"], json!("thinking"));
+        assert_eq!(msg["stop_reason"], json!("max_tokens"));
+    }
+
+    #[test]
+    fn non_stream_reasoning_text_fallback_mode() {
+        let response = json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "message": { "role": "assistant", "content": "ans", "reasoning_content": "why" },
+                "finish_reason": "stop"
+            }]
+        });
+        let msg =
+            openai_response_to_anthropic_with_mode(&response, "m", ReasoningMode::TextFallback)
+                .unwrap();
+        let content = msg["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], json!("text"));
+        assert_eq!(content[0]["text"], json!("why"));
+    }
+
+    #[test]
+    fn non_stream_reasoning_omit_mode_drops_it() {
+        let response = json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "message": { "role": "assistant", "content": "ans", "reasoning_content": "secret" },
+                "finish_reason": "stop"
+            }]
+        });
+        let msg =
+            openai_response_to_anthropic_with_mode(&response, "m", ReasoningMode::OmitWithWarning)
+                .unwrap();
+        let content = msg["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], json!("text"));
+        assert!(!msg.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn reasoning_before_tool_calls_preserves_order() {
+        let response = json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "I should call the tool",
+                    "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "f", "arguments": "{}" } }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let msg =
+            openai_response_to_anthropic_with_mode(&response, "m", ReasoningMode::ThinkingBlocks)
+                .unwrap();
+        let content = msg["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], json!("thinking"));
+        assert_eq!(content[1]["type"], json!("tool_use"));
+        assert_eq!(msg["stop_reason"], json!("tool_use"));
     }
 }
