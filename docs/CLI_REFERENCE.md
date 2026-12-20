@@ -22,6 +22,7 @@ nvproxy config {show,path,validate,set-proxy-key}
 nvproxy provider {list,add,set-key,set-url,remove,enable,disable}
 nvproxy model {list,add,set,remove,default,enable,disable,sync,map-anthropic}
 nvproxy claude configure
+nvproxy antigravity configure
 ```
 
 ## `nvproxy init`
@@ -283,6 +284,46 @@ never overwritten.
 
 Verify afterwards with `claude --debug`, then `/status` and `/model` inside
 Claude Code.
+
+## `nvproxy antigravity`
+
+### `antigravity configure`
+
+Point the Antigravity CLI (`agy`) at the local nvproxy Gemini gateway by merging
+the gateway settings into `~/.gemini/antigravity-cli/settings.json`. The existing
+file is read strictly, unrelated settings **and existing custom models** are
+preserved, a timestamped backup is created before modifying, and the write is
+atomic with owner-only permissions.
+
+```bash
+nvproxy antigravity configure --model qwen/qwen4-35b-a3b
+```
+
+Options:
+
+- `--model <MODEL_ID>` — register an NVIDIA model id as an Antigravity custom
+  model (repeatable). The id is the **plain** upstream model nvproxy resolves.
+  When omitted, nvproxy offers your configured + discovered models (requires a
+  reachable provider). Each is registered under a generated `nvproxy-<slug>` key
+  selectable via `agy --model <key>` or `/model`.
+- `--base-url <URL>` — gateway root (no `/v1beta`). Defaults to the configured
+  server host/port.
+- `--settings-path <PATH>` — explicit settings file (default:
+  `~/.gemini/antigravity-cli/settings.json`).
+- `--dry-run` — preview the changes without writing.
+
+The written settings merge `modelProvider: "gemini"` and
+`customModelsConfig.customModels`. Credentials are **not** written — the user
+supplies `GEMINI_API_KEY` (the local proxy key) and `GOOGLE_GEMINI_BASE_URL` as
+environment variables.
+
+> Antigravity CLI expects the `modelName` to be the plain upstream id, not a
+> `gemini-api://<base>/models/<id>` URI (which it passes through verbatim and
+> 404s). The endpoint host comes from `GOOGLE_GEMINI_BASE_URL`.
+
+Verify afterwards with `agy models` (the registered models appear under their
+`NVProxy <model-id>` label), then select one with `/model`. See
+`docs/ANTIGRAVITY_SETUP.md`.
 
 ## Exit codes
 

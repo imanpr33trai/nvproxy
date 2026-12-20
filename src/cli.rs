@@ -85,6 +85,13 @@ pub struct AgyConfigure {
     /// Do not write; preview the changes only.
     #[arg(long)]
     pub dry_run: bool,
+    /// Register an NVIDIA model id as an Antigravity custom model (repeatable).
+    ///
+    /// When omitted, the configured/discovered models are offered. Each value
+    /// is the upstream NVIDIA model id nvproxy resolves (e.g.
+    /// `qwen/qwen4-35b-a3b`); Antigravity selects it by a generated key.
+    #[arg(long = "model", value_name = "MODEL_ID")]
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -354,7 +361,7 @@ pub async fn run_with_command(command: Command, cli: &Cli) -> i32 {
                 1
             }
         },
-        Command::Antigravity(a) => match run_antigravity(a, &cli.json_config) {
+        Command::Antigravity(a) => match run_antigravity(a, &cli.json_config).await {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1238,13 +1245,28 @@ fn run_claude_configure(args: ClConfigure, json_path: &Option<PathBuf>) -> Resul
 }
 
 /// `nvproxy antigravity` — configure Antigravity CLI (agy) for the gateway.
-fn run_antigravity(args: AntigravityArgs, json_path: &Option<PathBuf>) -> Result<(), Error> {
+async fn run_antigravity(args: AntigravityArgs, json_path: &Option<PathBuf>) -> Result<(), Error> {
     match args.command {
-        AntigravityCommand::Configure(a) => run_antigravity_configure(a, json_path),
+        AntigravityCommand::Configure(a) => run_antigravity_configure(a, json_path).await,
     }
 }
 
-fn run_antigravity_configure(args: AgyConfigure, json_path: &Option<PathBuf>) -> Result<(), Error> {
+/// Build a registry-friendly Antigravity model key from an NVIDIA model id.
+///
+/// The key is what the user passes to `agy --model <key>` or picks in `/model`.
+fn antigravity_model_key(model_id: &str) -> String {
+    format!("nvproxy-{}", model_id_to_slug(model_id))
+}
+
+/// A human label for an NVIDIA model id shown in `agy /model`.
+fn antigravity_model_label(model_id: &str) -> String {
+    format!("NVProxy {model_id}")
+}
+
+async fn run_antigravity_configure(
+    args: AgyConfigure,
+    json_path: &Option<PathBuf>,
+) -> Result<(), Error> {
     let json = load_or_empty(json_path.as_deref())?;
 
     // Determine the base URL: explicit flag, else derive from the server config.
@@ -1260,6 +1282,58 @@ fn run_antigravity_configure(args: AgyConfigure, json_path: &Option<PathBuf>) ->
             format!("http://{host}:{}", cfg.server.port)
         }
     };
+
+    // Resolve which NVIDIA model ids to register as Antigravity custom models.
+    // Explicit `--model` flags win; otherwise offer the configured + discovered
+    // models. The id stored is the PLAIN upstream id nvproxy resolves — never a
+    // `gemini-api://` URI (Antigravity v1.6.1 passes such a scheme through
+    // verbatim as the model id and 404s).
+    let mut model_ids: Vec<String> = args
+        .models
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+
+    let mut discovery_note = String::new();
+    if model_ids.is_empty() {
+        // Try to offer discovered + configured models.
+        let mut seen = std::collections::BTreeSet::new();
+        for alias in json.models.keys() {
+            if let Some(entry) = json.models.get(alias) {
+                if !entry.model_id.trim().is_empty() {
+                    seen.insert(entry.model_id.clone());
+                }
+            }
+        }
+        // Best-effort discovery (never fatal): if the provider is reachable,
+        // offer the live catalogue too.
+        match build_runtime_config(json_path) {
+            Ok(cfg) => match fetch_discovered_models(&cfg).await {
+                Ok(discovered) => {
+                    for m in discovered {
+                        seen.insert(m.id);
+                    }
+                }
+                Err(e) => {
+                    discovery_note = format!("(model discovery unavailable: {e})");
+                }
+            },
+            Err(e) => {
+                discovery_note = format!("(model discovery unavailable: {e})");
+            }
+        }
+        model_ids = seen.into_iter().collect();
+    }
+
+    let specs: Vec<crate::storage::antigravity_settings::CustomModelSpec> = model_ids
+        .iter()
+        .map(|id| crate::storage::antigravity_settings::CustomModelSpec {
+            key: antigravity_model_key(id),
+            model_name: id.clone(),
+            label: antigravity_model_label(id),
+        })
+        .collect();
 
     // The proxy key the user must put in GEMINI_API_KEY (the LOCAL proxy key,
     // never the NVIDIA key). Resolved for display only; never written to the
@@ -1277,6 +1351,17 @@ fn run_antigravity_configure(args: AgyConfigure, json_path: &Option<PathBuf>) ->
     println!();
     println!("Antigravity CLI (agy) gateway configuration:");
     println!("  settings file will set:  modelProvider = \"gemini\"");
+    if !specs.is_empty() {
+        println!("  and register {} custom model(s):", specs.len());
+        for spec in &specs {
+            println!("    {}  ->  {}", spec.key, spec.model_name);
+        }
+    } else {
+        println!("  (no models registered — pass --model MODEL_ID to add some)");
+    }
+    if !discovery_note.is_empty() {
+        println!("  {discovery_note}");
+    }
     println!();
     println!("Antigravity reads its credential and endpoint from ENVIRONMENT VARIABLES,");
     println!("not from settings.json. Set these in your shell before running `agy`:");
@@ -1302,10 +1387,7 @@ fn run_antigravity_configure(args: AgyConfigure, json_path: &Option<PathBuf>) ->
         return Ok(());
     }
 
-    let confirm = prompt_line(
-        "Write modelProvider=gemini to the settings file? [y/N] ",
-        "n",
-    )?;
+    let confirm = prompt_line("Write these settings to the file? [y/N] ", "n")?;
     if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
         println!("aborted; no changes written.");
         return Ok(());
@@ -1313,6 +1395,7 @@ fn run_antigravity_configure(args: AgyConfigure, json_path: &Option<PathBuf>) ->
 
     let (update, path) = crate::storage::antigravity_settings::apply_gateway_settings(
         args.settings_path.as_deref(),
+        &specs,
     )?;
 
     println!();
@@ -1325,6 +1408,12 @@ fn run_antigravity_configure(args: AgyConfigure, json_path: &Option<PathBuf>) ->
     } else {
         println!("modelProvider was already \"gemini\" (unchanged)");
     }
+    if !update.custom_models.is_empty() {
+        println!(
+            "custom models registered: {}",
+            update.custom_models.join(", ")
+        );
+    }
 
     println!();
     println!("Verify:");
@@ -1333,7 +1422,11 @@ fn run_antigravity_configure(args: AgyConfigure, json_path: &Option<PathBuf>) ->
         base_url
     );
     println!("  agy");
-    println!("Then use Antigravity's model selection to pick a discovered model.");
+    if !specs.is_empty() {
+        println!("Then select a model in Antigravity with `/model` (or `agy --model <key>`).");
+    } else {
+        println!("Then use Antigravity's model selection, or re-run with --model MODEL_ID.");
+    }
     Ok(())
 }
 
