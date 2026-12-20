@@ -10,6 +10,9 @@ fn state_with_aliases(base_url: &str, strict: bool) -> nvproxy::state::AppState 
     cfg.provider.nvidia.base_url = base_url.to_string();
     cfg.provider.nvidia.api_key = Some("test-nvidia-key".to_string());
     cfg.provider.nvidia.configured = true;
+    // Disable dynamic discovery so this test exercises configured-alias listing
+    // in isolation (discovery is covered by dedicated tests).
+    cfg.models.discovery_enabled = false;
     cfg.models.default_model = Some("nvidia/default-model".to_string());
     cfg.models
         .aliases

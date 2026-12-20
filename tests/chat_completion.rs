@@ -292,3 +292,97 @@ async fn usage_not_double_counted_between_adapters() {
     assert_eq!(snap.input_tokens, 10);
     assert_eq!(snap.output_tokens, 5);
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic model discovery + strict mode
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn openai_model_listing_includes_discovered_models() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let mut cfg = nvproxy::config::Config::default();
+    cfg.auth.enabled = false;
+    cfg.provider.nvidia.base_url = mock.base_url.clone();
+    cfg.provider.nvidia.api_key = Some("test-nvidia-key".to_string());
+    cfg.provider.nvidia.configured = true;
+    cfg.models.discovery_enabled = true;
+    cfg.models.discovery_ttl_secs = 60;
+    cfg.models.discovery_timeout_ms = 2000;
+    // A configured alias that should also appear.
+    cfg.models.aliases.insert("fast".to_string(), "nvidia/mock-model".to_string());
+    let state = nvproxy::state::AppState::new(cfg).unwrap();
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client.get(format!("{base}/v1/models")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let data = body["data"].as_array().unwrap();
+    let ids: Vec<&str> = data.iter().filter_map(|m| m["id"].as_str()).collect();
+
+    // Configured alias present.
+    assert!(ids.contains(&"fast"));
+    // Discovered models present.
+    assert!(ids.contains(&"nvidia/mock-model"));
+    assert!(ids.contains(&"discovered/extra-model"));
+}
+
+#[tokio::test]
+async fn strict_mode_accepts_discovered_model() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let mut cfg = nvproxy::config::Config::default();
+    cfg.auth.enabled = false;
+    cfg.provider.nvidia.base_url = mock.base_url.clone();
+    cfg.provider.nvidia.api_key = Some("test-nvidia-key".to_string());
+    cfg.provider.nvidia.configured = true;
+    cfg.models.strict = true;
+    cfg.models.discovery_enabled = true;
+    cfg.models.discovery_ttl_secs = 60;
+    cfg.models.discovery_timeout_ms = 2000;
+    let state = nvproxy::state::AppState::new(cfg).unwrap();
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    // A discovered model id (not an alias) must be accepted under strict mode.
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "discovered/extra-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn strict_mode_rejects_unknown_model() {
+    let mock = spawn_mock_provider(Default::default()).await;
+    let mut cfg = nvproxy::config::Config::default();
+    cfg.auth.enabled = false;
+    cfg.provider.nvidia.base_url = mock.base_url.clone();
+    cfg.provider.nvidia.api_key = Some("test-nvidia-key".to_string());
+    cfg.provider.nvidia.configured = true;
+    cfg.models.strict = true;
+    cfg.models.discovery_enabled = true;
+    cfg.models.discovery_ttl_secs = 60;
+    cfg.models.discovery_timeout_ms = 2000;
+    let state = nvproxy::state::AppState::new(cfg).unwrap();
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    // An arbitrary unknown model id must be rejected even with discovery on.
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "totally/unknown-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "model_not_found");
+}

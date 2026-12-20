@@ -369,4 +369,141 @@ mod tests {
         assert!(snap.contains("good/model"));
         assert!(snap.last_refresh_failed);
     }
+
+    /// Spawn a tiny mock NVIDIA models server. Returns the base URL and a
+    /// counter of how many times /models was hit.
+    async fn spawn_models_server(body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::routing::get;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = axum::Router::new().route(
+            "/v1/models",
+            get(move || {
+                let hits = hits_clone.clone();
+                let body = body;
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::from_str::<serde_json::Value>(body).unwrap())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/v1/models"), hits)
+    }
+
+    #[tokio::test]
+    async fn parses_models_list_and_dedupes() {
+        let (url, _hits) = spawn_models_server(
+            r#"{"object":"list","data":[
+                {"id":"qwen/qwen4","object":"model","owned_by":"qwen"},
+                {"id":"qwen/qwen4","object":"model","owned_by":"qwen"},
+                {"id":"deepseek/r1","object":"model"}
+            ]}"#,
+        )
+        .await;
+        let cat = ModelCatalog::for_test(
+            &url,
+            Some("key".into()),
+            Duration::from_secs(60),
+            Duration::from_millis(500),
+        );
+        let snap = cat.refresh().await;
+        assert!(!snap.last_refresh_failed);
+        assert_eq!(snap.len(), 2); // duplicate removed
+        assert!(snap.contains("qwen/qwen4"));
+        assert!(snap.contains("deepseek/r1"));
+        assert_eq!(
+            snap.models.get("qwen/qwen4").unwrap().owned_by.as_deref(),
+            Some("qwen")
+        );
+    }
+
+    #[tokio::test]
+    async fn handles_missing_optional_fields() {
+        let (url, _hits) = spawn_models_server(r#"{"data":[{"id":"only-id"}]}"#).await;
+        let cat = ModelCatalog::for_test(
+            &url,
+            Some("key".into()),
+            Duration::from_secs(60),
+            Duration::from_millis(500),
+        );
+        let snap = cat.refresh().await;
+        assert!(snap.contains("only-id"));
+        assert!(snap.models.get("only-id").unwrap().owned_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn cache_ttl_serves_stale_without_refetch() {
+        let (url, hits) = spawn_models_server(r#"{"data":[{"id":"m1"}]}"#).await;
+        // A long TTL so both get() calls are unambiguously within the cache window
+        // (avoids racing second-granularity clock boundaries).
+        let cat = ModelCatalog::for_test(
+            &url,
+            Some("key".into()),
+            Duration::from_secs(3600),
+            Duration::from_millis(500),
+        );
+        let s1 = cat.get().await;
+        assert!(s1.contains("m1"));
+        let hits_after_first = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hits_after_first, 1, "first get must fetch once");
+        // Second get() within the TTL must be served from cache.
+        let s2 = cat.get().await;
+        assert!(s2.contains("m1"));
+        let hits_after_second = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hits_after_first, hits_after_second, "cached get must not refetch");
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_collapse_to_one_fetch() {
+        let (url, hits) = spawn_models_server(r#"{"data":[{"id":"m1"}]}"#).await;
+        let cat = ModelCatalog::for_test(
+            &url,
+            Some("key".into()),
+            Duration::from_secs(60),
+            Duration::from_millis(500),
+        );
+        // Fire many concurrent refreshes; single-flight should collapse them.
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let cat = cat.clone();
+            handles.push(tokio::spawn(async move { cat.get().await }));
+        }
+        for h in handles {
+            let snap = h.await.unwrap();
+            assert!(snap.contains("m1"));
+        }
+        // The exact count depends on scheduling, but it must be far fewer than 10.
+        let total = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(total <= 3, "expected single-flight collapse, got {total} fetches");
+    }
+
+    #[tokio::test]
+    async fn is_known_model_checks_aliases_and_catalog() {
+        let (url, _hits) = spawn_models_server(r#"{"data":[{"id":"discovered/model"}]}"#).await;
+        let mut cfg = Config::default();
+        cfg.models.discovery_enabled = true;
+        cfg.models.discovery_ttl_secs = 60;
+        cfg.models.discovery_timeout_ms = 500;
+        cfg.models.aliases.insert("myalias".into(), "target".into());
+        cfg.models.default_model = Some("thedefault".into());
+
+        let cat = ModelCatalog::for_test(
+            &url,
+            Some("key".into()),
+            Duration::from_secs(60),
+            Duration::from_millis(500),
+        );
+        // Configured alias/default are known without a fetch.
+        assert!(cat.is_known_model(&cfg, "myalias").await);
+        assert!(cat.is_known_model(&cfg, "thedefault").await);
+        // Discovered model is known after a fetch.
+        assert!(cat.is_known_model(&cfg, "discovered/model").await);
+        // Unknown model is rejected.
+        assert!(!cat.is_known_model(&cfg, "nope/nope").await);
+    }
 }

@@ -498,6 +498,43 @@ async fn model_openai_format_unchanged() {
     assert_eq!(body["object"], "list");
 }
 
+#[tokio::test]
+async fn anthropic_discovery_filters_non_claude_ids() {
+    // An Anthropic-facing id that does NOT contain claude/anthropic must be
+    // excluded from the Anthropic listing (Claude Code would filter it anyway).
+    let mock = spawn_mock_provider(Default::default()).await;
+    let mut cfg = Config::default();
+    cfg.auth.enabled = false;
+    cfg.provider.nvidia.base_url = mock.base_url.clone();
+    cfg.provider.nvidia.api_key = Some("test-nvidia-key".to_string());
+    cfg.provider.nvidia.configured = true;
+    cfg.models.default_model = Some("nvidia/mock-model".to_string());
+    // A valid Claude-discoverable id and a non-conforming id.
+    cfg.models
+        .anthropic_aliases
+        .insert("nvproxy-anthropic-good".to_string(), "nvidia/mock-model".to_string());
+    cfg.models
+        .anthropic_aliases
+        .insert("plain-nvidia-id".to_string(), "nvidia/mock-model".to_string());
+    let state = AppState::new(cfg).unwrap();
+    let (base, _handle) = spawn_proxy(state).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{base}/v1/models?limit=1000"))
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let data = body["data"].as_array().unwrap();
+    let ids: Vec<&str> = data.iter().filter_map(|m| m["id"].as_str()).collect();
+    // The conforming id is present; the non-conforming one is filtered out.
+    assert!(ids.contains(&"nvproxy-anthropic-good"));
+    assert!(!ids.contains(&"plain-nvidia-id"));
+}
+
 // ---------------------------------------------------------------------------
 // Auxiliary endpoints
 // ---------------------------------------------------------------------------
