@@ -216,7 +216,7 @@ impl Default for RetryConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ModelsConfig {
     /// Default upstream model when the request omits `model`.
     pub default_model: Option<String>,
@@ -224,6 +224,13 @@ pub struct ModelsConfig {
     pub aliases: BTreeMap<String, String>,
     /// If true, reject requests whose model is not a known alias/default.
     pub strict: bool,
+    /// Whether dynamic NVIDIA model discovery is enabled. When true, the
+    /// gateway fetches the upstream model list and includes it in listings.
+    pub discovery_enabled: bool,
+    /// How long a discovered-models cache entry stays fresh, in seconds.
+    pub discovery_ttl_secs: u64,
+    /// Timeout for a single upstream model-list fetch, in milliseconds.
+    pub discovery_timeout_ms: u64,
     /// Anthropic-facing model id -> upstream model id (for `/v1/messages`).
     /// Populated from the JSON config's `anthropic_model_id` fields.
     pub anthropic_aliases: BTreeMap<String, String>,
@@ -234,6 +241,23 @@ pub struct ModelsConfig {
     /// Anthropic-facing model id -> per-model routing/behavior overrides.
     /// Populated from the JSON config's `models.*.anthropic` fields.
     pub anthropic_routing: BTreeMap<String, AnthropicModelRouting>,
+}
+
+impl Default for ModelsConfig {
+    fn default() -> Self {
+        Self {
+            default_model: None,
+            aliases: BTreeMap::new(),
+            strict: false,
+            discovery_enabled: true,
+            discovery_ttl_secs: 600,
+            discovery_timeout_ms: 10_000,
+            anthropic_aliases: BTreeMap::new(),
+            anthropic_display_names: BTreeMap::new(),
+            anthropic_descriptions: BTreeMap::new(),
+            anthropic_routing: BTreeMap::new(),
+        }
+    }
 }
 
 /// Resolved per-model Anthropic routing for a client-facing Anthropic model id.

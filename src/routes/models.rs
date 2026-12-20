@@ -45,38 +45,68 @@ pub async fn models(
         return Json(anthropic_model_list(&state, query.limit));
     }
 
-    Json(openai_model_list(&state))
+    Json(openai_model_list(&state).await)
 }
 
-/// The OpenAI-compatible model listing (existing behavior).
-fn openai_model_list(state: &AppState) -> Value {
+/// The OpenAI-compatible model listing.
+///
+/// Combines (in this order, deduplicated by id):
+/// 1. The configured default model.
+/// 2. Configured model aliases.
+/// 3. Live discovered NVIDIA models (when discovery is enabled).
+///
+/// Configured aliases always take precedence over a discovered model with the
+/// same id, so an alias is never shadowed by the raw upstream id.
+async fn openai_model_list(state: &AppState) -> Value {
     let config = &state.config;
-    let mut data = Vec::new();
+    let mut entries: Vec<Value> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     // The default model, if configured.
     if let Some(default) = &config.models.default_model {
-        data.push(json!({
-            "id": default,
-            "object": "model",
-            "owned_by": "nvidia",
-            "type": "default",
-        }));
+        if seen.insert(default.clone()) {
+            entries.push(json!({
+                "id": default,
+                "object": "model",
+                "owned_by": "nvidia",
+                "type": "default",
+            }));
+        }
     }
 
     // Configured aliases.
     for (alias, target) in &config.models.aliases {
-        data.push(json!({
-            "id": alias,
-            "object": "model",
-            "owned_by": "nvidia",
-            "type": "alias",
-            "upstream_model": target,
-        }));
+        if seen.insert(alias.clone()) {
+            entries.push(json!({
+                "id": alias,
+                "object": "model",
+                "owned_by": "nvidia",
+                "type": "alias",
+                "upstream_model": target,
+            }));
+        }
+    }
+
+    // Live discovered models (best-effort; never fail the listing).
+    if config.models.discovery_enabled {
+        let snap = state.catalog.get().await;
+        for (id, model) in &snap.models {
+            // Skip if an alias/default already uses this id.
+            if seen.contains(id) {
+                continue;
+            }
+            entries.push(json!({
+                "id": id,
+                "object": "model",
+                "owned_by": model.owned_by.as_deref().unwrap_or("nvidia"),
+                "type": "discovered",
+            }));
+        }
     }
 
     json!({
         "object": "list",
-        "data": data,
+        "data": entries,
     })
 }
 

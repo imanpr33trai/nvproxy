@@ -1,5 +1,6 @@
 //! NVIDIA provider integration.
 
+pub mod catalog;
 pub mod client;
 pub mod request;
 pub mod response;

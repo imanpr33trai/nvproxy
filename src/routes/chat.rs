@@ -62,7 +62,30 @@ pub async fn chat_completions(
     };
 
     // Normalize via the OpenAI adapter (resolves model, validates, preserves fields).
-    let adapter = OpenAiChatAdapter::new(state.config.clone());
+    // Under strict mode, also accept model ids validated against the dynamic
+    // catalogue (so a discovered NVIDIA model works without a per-model alias),
+    // while still rejecting arbitrary unknown ids. The adapter is synchronous,
+    // so the catalogue check is done here and the accepted id is passed in.
+    let adapter = if state.config.models.strict {
+        let requested = incoming
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_configured = state.config.models.aliases.contains_key(&requested)
+            || state.config.models.default_model.as_deref() == Some(requested.as_str());
+        let allowed = if is_configured || requested.is_empty() {
+            Vec::new()
+        } else if state.catalog.is_known_model(&state.config, &requested).await {
+            vec![requested]
+        } else {
+            return error_response(Error::UnknownModel(requested));
+        };
+        OpenAiChatAdapter::with_strict_allowed(state.config.clone(), allowed)
+    } else {
+        OpenAiChatAdapter::new(state.config.clone())
+    };
     let normalized = match adapter.normalize(incoming) {
         Ok(n) => n,
         Err(e) => return error_response(e),

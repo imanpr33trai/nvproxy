@@ -79,6 +79,9 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub semaphore: Arc<Semaphore>,
     pub metrics: Arc<Metrics>,
+    /// Dynamic NVIDIA model catalogue (cached, TTL-refreshed). Always present;
+    /// performs no I/O unless discovery is enabled and a listing is requested.
+    pub catalog: crate::providers::nvidia::catalog::ModelCatalog,
 }
 
 impl AppState {
@@ -86,11 +89,13 @@ impl AppState {
     pub fn new(config: Config) -> Result<Self, crate::errors::Error> {
         let client = build_http_client(&config)?;
         let semaphore = Arc::new(Semaphore::new(config.server.max_concurrent_requests));
+        let catalog = crate::providers::nvidia::catalog::ModelCatalog::from_config(&config);
         Ok(Self {
             config: Arc::new(config),
             http_client: client,
             semaphore,
             metrics: Arc::new(Metrics::default()),
+            catalog,
         })
     }
 
