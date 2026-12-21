@@ -40,6 +40,14 @@ pub struct Metrics {
     pub gemini_failed_requests: AtomicU64,
     /// Total Gemini-protocol tool-call requests (response contained tool calls).
     pub gemini_tool_call_requests: AtomicU64,
+    /// Total Responses-protocol requests.
+    pub responses_requests: AtomicU64,
+    /// Total Responses-protocol streaming requests.
+    pub responses_streaming_requests: AtomicU64,
+    /// Total Responses-protocol requests that failed.
+    pub responses_failed_requests: AtomicU64,
+    /// Total Responses-protocol tool-call requests (response contained tool calls).
+    pub responses_tool_call_requests: AtomicU64,
 }
 
 impl Metrics {
@@ -66,6 +74,10 @@ impl Metrics {
             gemini_streaming_requests: self.gemini_streaming_requests.load(Ordering::Relaxed),
             gemini_failed_requests: self.gemini_failed_requests.load(Ordering::Relaxed),
             gemini_tool_call_requests: self.gemini_tool_call_requests.load(Ordering::Relaxed),
+            responses_requests: self.responses_requests.load(Ordering::Relaxed),
+            responses_streaming_requests: self.responses_streaming_requests.load(Ordering::Relaxed),
+            responses_failed_requests: self.responses_failed_requests.load(Ordering::Relaxed),
+            responses_tool_call_requests: self.responses_tool_call_requests.load(Ordering::Relaxed),
         }
     }
 
@@ -116,6 +128,10 @@ pub struct MetricsSnapshot {
     pub gemini_streaming_requests: u64,
     pub gemini_failed_requests: u64,
     pub gemini_tool_call_requests: u64,
+    pub responses_requests: u64,
+    pub responses_streaming_requests: u64,
+    pub responses_failed_requests: u64,
+    pub responses_tool_call_requests: u64,
 }
 
 /// Shared state available to all request handlers.

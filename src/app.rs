@@ -26,6 +26,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models", axum::routing::get(routes::models))
         // Anthropic Messages API (Claude Code).
         .route("/v1/messages", axum::routing::post(routes::messages))
+        .route("/v1/responses", axum::routing::post(routes::responses))
         .route(
             "/v1/messages/count_tokens",
             axum::routing::post(routes::count_tokens),

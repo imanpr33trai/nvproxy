@@ -60,6 +60,42 @@ pub enum Command {
     Claude(ClaudeArgs),
     /// Configure Antigravity CLI (agy) to use nvproxy as its Gemini gateway.
     Antigravity(AntigravityArgs),
+    /// Configure the OpenAI Codex CLI to use nvproxy as its Responses gateway.
+    Codex(CodexArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CodexArgs {
+    #[command(subcommand)]
+    pub command: CodexCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CodexCommand {
+    /// Point the Codex CLI at the local nvproxy Responses gateway (config.toml).
+    Configure(CodexConfigure),
+}
+
+#[derive(Debug, Args)]
+pub struct CodexConfigure {
+    /// The gateway base URL including the /v1 prefix (Codex appends /responses).
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// The model slug Codex should select (an nvproxy alias or NVIDIA model id).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// The provider id to write (default: nvproxy).
+    #[arg(long, default_value = "nvproxy")]
+    pub provider_id: String,
+    /// The environment variable holding the local nvproxy proxy key.
+    #[arg(long, default_value = "NVPROXY_API_KEY")]
+    pub env_key: String,
+    /// Explicit config.toml path (default: $CODEX_HOME/config.toml or ~/.codex/config.toml).
+    #[arg(long)]
+    pub config_path: Option<PathBuf>,
+    /// Do not write; preview the changes only.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -362,6 +398,13 @@ pub async fn run_with_command(command: Command, cli: &Cli) -> i32 {
             }
         },
         Command::Antigravity(a) => match run_antigravity(a, &cli.json_config).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        Command::Codex(a) => match run_codex(a, &cli.json_config).await {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1427,6 +1470,132 @@ async fn run_antigravity_configure(
     } else {
         println!("Then use Antigravity's model selection, or re-run with --model MODEL_ID.");
     }
+    Ok(())
+}
+
+async fn run_codex(args: CodexArgs, json_path: &Option<PathBuf>) -> Result<(), Error> {
+    match args.command {
+        CodexCommand::Configure(a) => run_codex_configure(a, json_path).await,
+    }
+}
+
+async fn run_codex_configure(
+    args: CodexConfigure,
+    json_path: &Option<PathBuf>,
+) -> Result<(), Error> {
+    let json = load_or_empty(json_path.as_deref())?;
+
+    // Determine the base URL: explicit flag, else derive from the server config.
+    // Codex appends only `/responses`, so the base URL must include `/v1`.
+    let base_url = match &args.base_url {
+        Some(u) if !u.trim().is_empty() => {
+            let normalized = normalize_base_url(u.trim())?;
+            format!("{normalized}/v1")
+        }
+        _ => {
+            let cfg = crate::config::load_unvalidated(None)?;
+            let host = if cfg.is_loopback() {
+                "127.0.0.1".to_string()
+            } else {
+                cfg.server.host.clone()
+            };
+            format!("http://{host}:{}", cfg.server.port) + "/v1"
+        }
+    };
+
+    // Resolve the model slug: explicit flag, else the default model, else the
+    // first configured alias.
+    let model = match &args.model {
+        Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+        _ => {
+            if let Some(def) = &json.settings.default_model {
+                if !def.trim().is_empty() {
+                    def.clone()
+                } else {
+                    json.models
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| "qwen/qwen4-35b-a3b".to_string())
+                }
+            } else {
+                json.models
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "qwen/qwen4-35b-a3b".to_string())
+            }
+        }
+    };
+
+    let spec = crate::storage::codex_settings::CodexProviderSpec {
+        provider_id: args.provider_id.clone(),
+        base_url: base_url.clone(),
+        env_key: args.env_key.clone(),
+        model: model.clone(),
+    };
+
+    println!();
+    println!("OpenAI Codex CLI gateway configuration:");
+    println!("  config file will set:");
+    println!("    model = \"{}\"", spec.model);
+    println!("    model_provider = \"{}\"", spec.provider_id);
+    println!("    [model_providers.{}]", spec.provider_id);
+    println!("      base_url = \"{}\"", spec.base_url);
+    println!("      wire_api = \"responses\"");
+    println!("      env_key = \"{}\"", spec.env_key);
+    println!();
+    println!("Codex reads its credential from the ENVIRONMENT VARIABLE named by env_key,");
+    println!("not from config.toml. Set it in your shell before running `codex`:");
+    println!();
+    println!("  Bash/Zsh:");
+    println!("    export {}=\"<your nvproxy proxy key>\"", spec.env_key);
+    println!();
+    println!("  PowerShell:");
+    println!("    $env:{} = \"<your nvproxy proxy key>\"", spec.env_key);
+    println!();
+    println!("The value must be the LOCAL nvproxy proxy key, never the NVIDIA API key.");
+    println!("nvproxy injects the real NVIDIA credential on egress.");
+    println!();
+    println!("Note: the base URL includes /v1 because Codex appends only /responses.");
+    println!("wire_api = \"chat\" is not valid in recent Codex; only \"responses\" works.");
+
+    if args.dry_run {
+        println!();
+        println!("dry-run: no changes written.");
+        return Ok(());
+    }
+
+    let confirm = prompt_line("Write these settings to the file? [y/N] ", "n")?;
+    if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+        println!("aborted; no changes written.");
+        return Ok(());
+    }
+
+    let (update, path) =
+        crate::storage::codex_settings::apply_gateway_settings(args.config_path.as_deref(), &spec)?;
+
+    println!();
+    println!("config written to {}", path.display());
+    if update.will_backup {
+        println!("(a timestamped backup was created next to it)");
+    }
+    if update.model_set {
+        println!("model set to \"{}\"", spec.model);
+    }
+    if update.model_provider_set {
+        println!("model_provider set to \"{}\"", spec.provider_id);
+    }
+
+    println!();
+    println!("Verify:");
+    println!(
+        "  curl -sS {}/responses -H \"Authorization: Bearer ${}\" \\
+         -H \"content-type: application/json\" \\
+         -d '{{\"model\":\"{}\",\"input\":\"hi\",\"stream\":false}}'",
+        base_url, spec.env_key, model
+    );
+    println!("  codex exec \"say hello in one word\"");
     Ok(())
 }
 

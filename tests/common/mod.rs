@@ -38,6 +38,8 @@ pub struct MockConfig {
     pub fail_first_n: Option<usize>,
     /// If true, stream a tool-call response (for Anthropic tool streaming tests).
     pub stream_tools: bool,
+    /// If true, return a non-streaming tool-call response (for Responses tests).
+    pub tool_call: bool,
     /// If true, stream a reasoning response (reasoning_content deltas followed
     /// by text), for Anthropic thinking-block streaming tests.
     pub stream_reasoning: bool,
@@ -195,6 +197,10 @@ async fn chat_completions(
         return tool_streaming_response();
     }
 
+    if state.config.tool_call {
+        return tool_call_response();
+    }
+
     if state.config.stream_reasoning {
         return reasoning_streaming_response(false);
     }
@@ -218,6 +224,35 @@ async fn chat_completions(
             "finish_reason": "stop"
         }],
         "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    });
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        response.to_string(),
+    )
+        .into_response()
+}
+
+/// Build a non-streaming tool-call response.
+fn tool_call_response() -> Response {
+    let response = json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "model": "nvidia/mock-model",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_mock_1",
+                    "type": "function",
+                    "function": { "name": "Read", "arguments": "{\"path\":\"src/main.rs\"}" }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18}
     });
     (
         StatusCode::OK,

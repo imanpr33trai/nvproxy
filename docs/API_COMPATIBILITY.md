@@ -18,14 +18,17 @@ tool-call support, streaming behavior, and known limitations.
 | Gemini model discovery | `GET /v1beta/models` | **Implemented** | — | — | — |
 | Gemini token counting | `POST /v1beta/models/{model}:countTokens` | **Implemented (estimate)** | — | — | — |
 | Claude Code connection warming | `GET/HEAD /api/hello` | **New** | — | — | — |
-| OpenAI Responses | `POST /v1/responses` | Existing status retained (not implemented) | — | — | — |
+| OpenAI Responses (Codex CLI) | `POST /v1/responses` | **Implemented** | Yes | Yes | Yes |
 
-> **Scope rule**: the OpenAI Chat Completions, Anthropic Messages, and Gemini
-> GenerateContent adapters are all registered and share one server, NVIDIA
-> client, config, auth, concurrency, and metrics system. The OpenAI Responses
-> adapter remains an explicit stub that returns an error rather than pretending
-> to support the protocol. See [docs/GEMINI_COMPATIBILITY.md](GEMINI_COMPATIBILITY.md)
-> for the Gemini feature set and limitations.
+> **Scope rule**: the OpenAI Chat Completions, Anthropic Messages, Gemini
+> GenerateContent, and OpenAI Responses adapters are all registered and share
+> one server, NVIDIA client, config, auth, concurrency, and metrics system. The
+> OpenAI Responses adapter was previously an explicit stub that returned an
+> error rather than pretending to support the protocol; it is now a full
+> implementation. See [docs/CODEX_COMPATIBILITY.md](CODEX_COMPATIBILITY.md) for
+> the Responses feature set and limitations, and
+> [docs/GEMINI_COMPATIBILITY.md](GEMINI_COMPATIBILITY.md) for the Gemini feature
+> set and limitations.
 
 The Anthropic Messages adapter translates between the Anthropic protocol and
 NVIDIA Chat Completions in both directions, including streaming SSE, tool calls,
@@ -50,6 +53,7 @@ feature set, translation tables, and limitations.
 | POST | `/v1beta/models/{model}:generateContent` | Yes | Gemini generation. |
 | POST | `/v1beta/models/{model}:streamGenerateContent` | Yes | Gemini streaming. |
 | POST | `/v1beta/models/{model}:countTokens` | Yes | Gemini token counting (labeled estimate). |
+| POST | `/v1/responses` | Yes | OpenAI Responses API (Codex CLI). |
 | GET/HEAD | `/api/hello` | No | Claude Code connection warming. |
 | GET | `/metrics` | No | Operational metrics. |
 
@@ -118,8 +122,12 @@ Error `type` and `code` values are stable and documented in `src/errors.rs`.
 
 ## Known limitations
 
-- **OpenAI Responses** (`/v1/responses`) is not implemented. Requests to it are
-  not routed (the route is not registered).
+- **OpenAI Responses** (`/v1/responses`) is implemented, including streaming and
+  tool calls, and is validated against the Codex CLI (see
+  [docs/CODEX_COMPATIBILITY.md](CODEX_COMPATIBILITY.md)). nvproxy is stateless:
+  stored responses and `previous_response_id` continuation are **not** supported
+  (the full conversation input is replayed each turn), and OpenAI-hosted tools
+  and encrypted reasoning content are not provided.
 - **Anthropic Messages** (`/v1/messages`) is implemented, including streaming and
   tool calls. Reasoning models are translated to Anthropic `thinking` blocks
   (configurable via `reasoning_mode`); signed thinking signatures, prompt-cache
@@ -143,6 +151,10 @@ OPENAI_BASE_URL=http://127.0.0.1:3000/v1
 OPENAI_API_KEY=local-de…-key
 ```
 
-Agents that speak a different protocol (Responses, Anthropic Messages) require
-the corresponding adapter, which is not yet implemented. Changing the base URL
-alone does not make a different protocol compatible.
+Agents that speak a different protocol use the corresponding nvproxy adapter:
+OpenAI Chat Completions and OpenAI Responses (`/v1/responses`, Codex CLI) on the
+OpenAI side, Anthropic Messages on `/v1/messages`, and Gemini GenerateContent on
+`/v1beta/...`. Each protocol has its own endpoint and configuration command
+(`nvproxy codex configure`, `nvproxy claude configure`, `nvproxy antigravity
+configure`); changing the base URL alone does not make a different protocol
+compatible.

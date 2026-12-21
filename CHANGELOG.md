@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+This release adds native **OpenAI Responses API** compatibility, so the
+OpenAI **Codex CLI** can use NVIDIA-backed models through nvproxy as a fourth
+inbound protocol — sharing the same NVIDIA client, model catalogue,
+authentication, concurrency control, metrics, and streaming lifecycle as the
+existing OpenAI, Anthropic, and Gemini adapters.
+
+### Added
+
+- **Native OpenAI Responses adapter** — `POST /v1/responses` (non-streaming and
+  SSE streaming), translating between the Responses protocol and NVIDIA Chat
+  Completions. Full request/response translation: instructions, developer/user/
+  assistant messages, text and image content, function declarations, function
+  calls, function-call outputs, tool choice, parallel tool calls, generation
+  parameters, JSON/structured output, finish reasons, and usage.
+- **Codex CLI compatibility** — validated end-to-end against Codex CLI 0.177.4
+  with a real NVIDIA model (`qwen/qwen4-35b-a3b`): basic generation, streaming,
+  real function-call translation, local tool execution, tool-result replay, and
+  multi-turn continuation with actual file side-effects.
+- **Responses SSE streaming** — incremental translation of NVIDIA OpenAI-style
+  SSE into the Responses event lifecycle (`response.created`,
+  `response.in_progress`, `response.output_item.added`,
+  `response.output_text.delta`, `response.output_text.done`,
+  `response.function_call_arguments.delta/done`, `response.output_item.done`,
+  `response.completed`/`response.incomplete`/`response.failed`). Tool calls are
+  reconstructed from complete `response.output_item.done` items; the terminal
+  event carries a valid response id and, when the upstream reported usage, a
+  complete integer usage block (whole-or-nothing, never fabricated).
+- **Function-call and tool-result correlation** — `call_id` is preserved across
+  streaming and multi-turn replay; parallel tool calls are buffered per tool
+  index; malformed completed arguments are skipped rather than presented as a
+  valid call.
+- **Responses usage and metrics** — input/output/reasoning/cached token usage is
+  captured exactly once per request (streaming and non-streaming) and exposed on
+  `GET /metrics` (`responses_requests`, `responses_streaming_requests`,
+  `responses_failed_requests`, `responses_tool_call_requests`).
+- **CLI: Codex configuration** — `nvproxy codex configure` safely merges the
+  nvproxy gateway into Codex's `config.toml` (`wire_api = "responses"`,
+  `base_url` with the `/v1` prefix, `env_key` indirection). It never writes an
+  API key into the config, backs up before modifying, writes atomically,
+  preserves unrelated settings and providers, refuses malformed TOML, and
+  supports `--dry-run`.
+
+### Fixed
+
+- **Codex built-in tool compatibility** — Codex's standard toolset mixes
+  `function` tools with built-in `namespace` tools (message/multi-agent). The
+  adapter now **skips** non-function tools instead of rejecting them, so Codex
+  requests succeed; skipped tools are never advertised as available.
+- **Streaming tool-call metric accounting** — the `responses_tool_call_requests`
+  counter is now recorded for streaming responses (previously only non-streaming).
+
+### Known limitations
+
+- nvproxy is **stateless** for Responses: stored responses and
+  `previous_response_id` continuation are not supported (the full conversation
+  input is replayed each turn, which is what Codex does).
+- OpenAI-hosted tools (`web_search`, `file_search`, etc.) and encrypted reasoning
+  content are not provided; reasoning items are dropped on request and never
+  fabricated. NVIDIA `reasoning_content` is reported as a token breakdown, not
+  exposed as a Responses reasoning transcript.
+- A custom Codex model catalog is **deferred**: Codex synthesizes fallback
+  metadata for unknown slugs, which is sufficient for the tested integration.
+  Populating a richer catalog would require NVIDIA capability metadata the
+  provider does not expose, so none is fabricated.
+
 ## [0.1.4] - 2026-12-20
 
 This release turns nvproxy into a true multi-protocol NVIDIA gateway. In

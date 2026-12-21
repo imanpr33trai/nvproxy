@@ -23,6 +23,7 @@ nvproxy provider {list,add,set-key,set-url,remove,enable,disable}
 nvproxy model {list,add,set,remove,default,enable,disable,sync,map-anthropic}
 nvproxy claude configure
 nvproxy antigravity configure
+nvproxy codex configure
 ```
 
 ## `nvproxy init`
@@ -324,6 +325,44 @@ environment variables.
 Verify afterwards with `agy models` (the registered models appear under their
 `NVProxy <model-id>` label), then select one with `/model`. See
 `docs/ANTIGRAVITY_SETUP.md`.
+
+## `nvproxy codex`
+
+### `codex configure`
+
+Points the OpenAI Codex CLI at the local nvproxy Responses gateway by safely
+writing `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`).
+
+```text
+nvproxy codex configure [--base-url URL] [--model MODEL_ID]
+                        [--provider-id nvproxy] [--env-key NVPROXY_API_KEY]
+                        [--config-path PATH] [--dry-run]
+```
+
+- `--base-url` — gateway base URL including `/v1` (Codex appends only
+  `/responses`). Defaults to the configured server address.
+- `--model` — the model slug Codex selects (an nvproxy alias or NVIDIA model
+  id). Defaults to the configured default model.
+- `--provider-id` — provider table id (default `nvproxy`).
+- `--env-key` — environment variable holding the local proxy key (default
+  `NVPROXY_API_KEY`). The key itself is never written to the file.
+- `--config-path` — explicit config.toml path.
+- `--dry-run` — preview without writing.
+
+The command merges a `[model_providers.<id>]` table with
+`wire_api = "responses"`, the `base_url`, and `env_key`, and sets the top-level
+`model` / `model_provider` selection keys. It backs up the existing file,
+preserves unrelated settings and other providers, writes atomically with
+owner-only permissions, and refuses to overwrite malformed TOML.
+
+Set the proxy key environment variable afterwards (never the NVIDIA key):
+
+```bash
+export NVPROXY_API_KEY="<your-nvproxy-proxy-key>"
+codex exec "say hello in one word"
+```
+
+See `docs/CODEX_COMPATIBILITY.md`.
 
 ## Exit codes
 
