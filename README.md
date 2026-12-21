@@ -58,6 +58,9 @@ Custom Agents ──┤
 - **Google Gemini GenerateContent API** (`/v1beta/models/...`) for Gemini
   clients and the Antigravity CLI (`agy`), including streaming and function
   calling.
+- **OpenAI Responses API** (`POST /v1/responses`) for the OpenAI Codex CLI,
+  including streaming, tool calling, and multi-turn tool execution. Configure
+  with `nvproxy codex configure`.
 - **Streaming-first**: chunks are forwarded as they arrive via Reqwest's byte
   stream + Axum's streaming body. No full-response buffering.
 - **Model alias mapping** with an optional default model and strict mode.
@@ -293,6 +296,35 @@ curl -sS "http://127.0.0.1:3000/v1beta/models/<model>:generateContent" \
 See [`docs/GEMINI_COMPATIBILITY.md`](docs/GEMINI_COMPATIBILITY.md) and
 [`docs/ANTIGRAVITY_SETUP.md`](docs/ANTIGRAVITY_SETUP.md) for details.
 
+### OpenAI Codex CLI (Responses API)
+
+The Codex CLI speaks the OpenAI Responses protocol. Configure it with:
+
+```bash
+nvproxy codex configure --model "qwen/qwen4-35b-a3b"
+```
+
+This safely writes `~/.codex/config.toml` (backup + atomic write, preserving
+unrelated settings) with a `[model_providers.nvproxy]` table using
+`wire_api = "responses"` and a `base_url` that includes `/v1` (Codex appends
+only `/responses`). Then set the **proxy** key (not the NVIDIA key):
+
+```bash
+export NVPROXY_API_KEY="<your-nvproxy-proxy-key>"
+codex exec "say hello in one word"
+```
+
+Generic Responses clients can call:
+
+```bash
+curl -sS "http://127.0.0.1:3000/v1/responses" \
+  -H "Authorization: Bearer $NVPROXY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen/qwen4-35b-a3b","input":"What is 17*23?","stream":false}'
+```
+
+See [`docs/CODEX_COMPATIBILITY.md`](docs/CODEX_COMPATIBILITY.md) for details.
+
 ## API endpoints
 
 | Method | Endpoint | Purpose |
@@ -308,6 +340,7 @@ See [`docs/GEMINI_COMPATIBILITY.md`](docs/GEMINI_COMPATIBILITY.md) and
 | POST | `/v1beta/models/{model}:generateContent` | Gemini generation |
 | POST | `/v1beta/models/{model}:streamGenerateContent` | Gemini streaming |
 | POST | `/v1beta/models/{model}:countTokens` | Gemini token counting (labeled estimate) |
+| POST | `/v1/responses` | OpenAI Responses API (Codex CLI) |
 | GET/HEAD | `/api/hello` | Claude Code connection warming |
 | GET | `/metrics` | Lightweight operational metrics |
 

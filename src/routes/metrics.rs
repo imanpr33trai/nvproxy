@@ -32,6 +32,11 @@ pub async fn metrics(State(state): State<AppState>) -> Json<Value> {
         "gemini_streaming_requests": snap.gemini_streaming_requests,
         "gemini_failed_requests": snap.gemini_failed_requests,
         "gemini_tool_call_requests": snap.gemini_tool_call_requests,
+        // Responses-protocol counters (bounded; no high-cardinality labels).
+        "responses_requests": snap.responses_requests,
+        "responses_streaming_requests": snap.responses_streaming_requests,
+        "responses_failed_requests": snap.responses_failed_requests,
+        "responses_tool_call_requests": snap.responses_tool_call_requests,
     }))
 }
 

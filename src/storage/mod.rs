@@ -7,6 +7,7 @@
 
 pub mod antigravity_settings;
 pub mod claude_settings;
+pub mod codex_settings;
 pub mod json_config;
 pub mod paths;
 pub mod store;
